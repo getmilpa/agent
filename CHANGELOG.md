@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.53.5](https://github.com/getmilpa/agent/compare/v0.53.4...v0.53.5) (2026-12-16)
+
+
+### Bug Fixes
+
+* gate outbound third-party and durable public mutations in all autonomy modes ([#140](https://github.com/getmilpa/agent/issues/140)) ([dfe8fef](https://github.com/getmilpa/agent/commit/dfe8fef043f27d3c07dd804fdb95c764a75b97f1))
+
 ## [0.53.4](https://github.com/getmilpa/agent/compare/v0.53.3...v0.53.4) (2026-11-20)
 
 
