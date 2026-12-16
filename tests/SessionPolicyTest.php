@@ -240,4 +240,47 @@ final class SessionPolicyTest extends TestCase
             );
         }
     }
+
+    /** An outbound third-party mutation pauses in EVERY mode (including auto and acknowledge) until granted. */
+    public function testOutboundThirdPartyMutationPausesInAllModesUntilGranted(): void
+    {
+        $politica = new SessionPolicy();
+        $charge = new EffectProfile(
+            Mutation::Persistent,
+            Externality::ThirdParty,
+            Reversibility::Irreversible,
+            Authority::WriteAsUser,
+        );
+
+        foreach ([AutonomyMode::Ask, AutonomyMode::Acknowledge, AutonomyMode::Auto] as $modo) {
+            self::assertSame(
+                PolicyDecision::AskPermission,
+                $politica->decide($this->sesion($modo), 'stripe:charge', mutating: true, requiresConfirmation: false, composed: $charge),
+                "mode {$modo->value} must pause before an ungranted third-party mutation",
+            );
+
+            self::assertSame(
+                PolicyDecision::Allow,
+                $politica->decide($this->sesion($modo, 'stripe:charge'), 'stripe:charge', mutating: true, requiresConfirmation: false, composed: $charge),
+                "mode {$modo->value} allows third-party mutation once granted in this session",
+            );
+        }
+    }
+
+    /** Durable public mutations pause in auto, while ephemeral public test runs stay allowed. */
+    public function testDurablePublicMutationsPauseInAutoWhileEphemeralPublicStaysAllowed(): void
+    {
+        $politica = new SessionPolicy();
+        $durablePublic = new EffectProfile(Mutation::Persistent, Externality::Public, Reversibility::Irreversible, Authority::WriteAsUser);
+        $ephemeralPublic = new EffectProfile(Mutation::Ephemeral, Externality::Public, Reversibility::ManualRecovery, Authority::WriteAsUser);
+
+        self::assertSame(
+            PolicyDecision::AskPermission,
+            $politica->decide($this->sesion(AutonomyMode::Auto), 'pkg:publish', mutating: true, requiresConfirmation: false, composed: $durablePublic),
+        );
+        self::assertSame(
+            PolicyDecision::Allow,
+            $politica->decide($this->sesion(AutonomyMode::Auto), 'test', mutating: true, requiresConfirmation: false, composed: $ephemeralPublic),
+        );
+    }
 }
