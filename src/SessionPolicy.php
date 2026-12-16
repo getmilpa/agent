@@ -144,6 +144,14 @@ final readonly class SessionPolicy
             return PolicyDecision::Allow;
         }
 
+        // Outbound third-party or durable public/unknown mutations cross the house perimeter and
+        // cannot be confined or rolled back locally; no autonomy mode may pre-approve them without
+        // an explicit session grant. Ephemeral public executions (e.g. test suites) remain governed
+        // by the session mode below.
+        if ($composed !== null && self::crossesOutboundMutationPerimeter($composed)) {
+            return PolicyDecision::AskPermission;
+        }
+
         // El modo EFECTIVO, no el declarado: un hijo vale lo que valga el más restrictivo de su
         // linaje. La invariante es que los permisos sólo se restringen hacia abajo del árbol.
         $efectivo = $ceiling === null ? $session->mode : $session->mode->strictest($ceiling);
@@ -151,6 +159,21 @@ final readonly class SessionPolicy
         return $efectivo->pausesBeforeMutation()
             ? PolicyDecision::AskPermission
             : PolicyDecision::Allow;
+    }
+
+    /**
+     * Whether a mutating call crosses the external house perimeter in a way no autonomy mode may
+     * pre-approve unattended: any third-party mutation, or any non-ephemeral public egress.
+     * Unclassified (`Unknown`) stays governed by Rule S2 ({@see \Milpa\Console\Consent::demanded()})
+     * and the session mode, parallel to {@see AutonomyMode::pausesBeforeEgress()}.
+     */
+    private static function crossesOutboundMutationPerimeter(\Milpa\Command\Effect\EffectProfile $composed): bool
+    {
+        return match ($composed->externality) {
+            \Milpa\Command\Effect\Externality::ThirdParty => true,
+            \Milpa\Command\Effect\Externality::Public => $composed->mutation !== \Milpa\Command\Effect\Mutation::Ephemeral,
+            default => false,
+        };
     }
 
     /**
