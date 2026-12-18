@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.53.8](https://github.com/getmilpa/agent/compare/v0.53.7...v0.53.8) (2026-12-18)
+
+### Bug Fixes
+
+* Preserve open trial workspaces in compacted session summaries so the next turn can resume or promote existing work. The optional `openTrials` field records the latest operation and a bounded list of observed paths per workspace. Sessions without open trials keep the same JSON.
+
 ## [0.53.7](https://github.com/getmilpa/agent/compare/v0.53.6...v0.53.7) (2026-12-18)
 
 ### Bug Fixes
