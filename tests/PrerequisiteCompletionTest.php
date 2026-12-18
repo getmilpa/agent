@@ -35,6 +35,8 @@ final class PrerequisiteCompletionTest extends TestCase
         yield 'legacy text' => [['result' => 'done'], true];
         yield 'domain data' => [['ok' => true, 'result' => '{"data":{"ok":false}}'], true];
         yield 'complete character count' => [['ok' => true, 'result' => 'é', 'resultChars' => 1], true];
+        yield 'five characters in six bytes' => [['ok' => true, 'result' => 'ÁRBOL', 'resultChars' => 5], true];
+        yield 'one character missing despite six bytes' => [['ok' => true, 'result' => 'ÁRBOL', 'resultChars' => 6], false];
         yield 'no result' => [['ok' => true], false];
     }
 
@@ -43,6 +45,13 @@ final class PrerequisiteCompletionTest extends TestCase
     public function testOnlyAnAdmissibleOutcomeCompletesTheObligation(array $payload, bool $expected): void
     {
         self::assertSame($expected, PrerequisiteCompletion::of($payload));
+    }
+
+    public function testStandalonePrerequisiteChecksHaveAMultibyteFallback(): void
+    {
+        $manifest = json_decode((string) file_get_contents(\dirname(__DIR__) . '/composer.json'), true, 512, \JSON_THROW_ON_ERROR);
+
+        self::assertArrayHasKey('symfony/polyfill-mbstring', $manifest['require']);
     }
 
     /** A new store folds the unchanged events, retaining a failed obligation until success. */
