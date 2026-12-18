@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.53.6](https://github.com/getmilpa/agent/compare/v0.53.5...v0.53.6) (2026-12-18)
+
+### Bug Fixes
+
+* Require `symfony/polyfill-mbstring` in production so prerequisite checks count UTF-8 characters correctly when the native extension is absent.
+
 ## [0.53.5](https://github.com/getmilpa/agent/compare/v0.53.4...v0.53.5) (2026-12-16)
 
 
