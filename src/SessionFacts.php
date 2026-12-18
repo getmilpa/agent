@@ -148,11 +148,10 @@ final readonly class SessionFacts
             'executions' => $executions,
             'decisions' => $this->decisionsThrough($throughSeq),
             'evidence' => $evidence,
-            // The lifecycle survives the cut with the facts it is derived from: without this line,
-            // «attempted but not materialized» would be a distinction the model has to carry in its
-            // own reasoning — which a measured run showed it pays tokens for, and loses.
+            // Keep attempts, materialized work and changes confined to a trial distinct across cuts.
             'workState' => $this->artifactWorkStates(),
             ...($hasTruncatedResult ? ['resultRecovery' => self::RESULT_RECOVERY_POLICY] : []),
+            ...OpenTrialFacts::project($this->events, $throughSeq),
         ];
     }
 
