@@ -189,9 +189,9 @@ final readonly class FactualSummarizer implements Summarizer
      * The most recent facts stay whole because they are the ones the next step reads; what is
      * dropped is announced in the block itself — `elided` and `note` — so the model is told there
      * IS more and where it lives, instead of being handed a list that quietly claims to be all of
-     * it. Human decisions are never dropped: they are the most expensive thing in the whole session
-     * to lose, and they are small. The full set stays queryable through {@see SessionFacts} — this
-     * trims only the model-facing projection, never the stream and never a query's answer.
+     * it. Open trials outlast those lists. Their path and workspace omissions are counted separately
+     * so the newest workspace can still be resumed. Human decisions stay intact even when they alone
+     * exceed the allowance. Only the model-facing projection is trimmed here.
      *
      * @param array<string, mixed> $facts
      *
@@ -204,19 +204,16 @@ final readonly class FactualSummarizer implements Summarizer
         }
 
         $elided = 0;
-        while (true) {
-            if (!self::dropOldestEntry($facts)) {
-                break;
-            }
+        while (self::dropOldestEntry($facts)) {
             ++$elided;
             $facts['elided'] = $elided;
             $facts['note'] = 'query session facts for older operations';
             if (\strlen(self::encodeFacts($facts)) <= $maxChars) {
-                break;
+                return $facts;
             }
         }
 
-        return $facts;
+        return OpenTrialFacts::fit($facts, $maxChars);
     }
 
     /**
