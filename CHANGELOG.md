@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.53.7](https://github.com/getmilpa/agent/compare/v0.53.6...v0.53.7) (2026-12-18)
+
+### Bug Fixes
+
+* Preserve structured provider `content` arrays (such as Anthropic `tool_use` and `tool_result` blocks) verbatim under `content_blocks` in `ModelCallIntake` without altering string messages or fabricating roles.
+
 ## [0.53.6](https://github.com/getmilpa/agent/compare/v0.53.5...v0.53.6) (2026-12-18)
 
 ### Bug Fixes

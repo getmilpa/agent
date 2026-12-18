@@ -38,14 +38,14 @@ final class ModelCallIntake
      * composition that Session declared before the gateway added prompts, tool exchanges, or
      * provider-specific rewrites. They are deliberately not joined by position or content.
      *
-     * @param list<string>                                                                                       $tools          Offered tool names in observed order.
-     * @param bool                                                                                               $toolsUnknown   Tools travelled, but their names could not be read.
-     * @param list<array{role: string, content: string, tool_calls?: mixed, tool_call_id?: mixed, name?: mixed}> $messages       Observed message content and optional raw call provenance (Greenhouse E1240/E1242).
-     * @param array<string, mixed>|null                                                                          $omitted        Declared omissions; null means none were declared.
-     * @param list<array{role: string, content: string, class: value-of<WindowMessageClass>}>|null               $window         Logical window declared by its composer, separate from the provider payload.
-     * @param array<string,mixed>|null                                                                           $responseFormat Explicit provider-wire output format, when observed.
-     * @param array<string,mixed>|null                                                                           $outputBudget   Output-limit fields exactly as observed, not inferred defaults.
-     * @param array<string,mixed>|null                                                                           $thinking       Explicit provider thinking object, without inferred defaults.
+     * @param list<string>                                                                                                                                 $tools          Offered tool names in observed order.
+     * @param bool                                                                                                                                         $toolsUnknown   Tools travelled, but their names could not be read.
+     * @param list<array{role: string, content: string, content_blocks?: array<array-key, mixed>, tool_calls?: mixed, tool_call_id?: mixed, name?: mixed}> $messages       Observed message content and optional raw call provenance (Greenhouse E1240/E1242).
+     * @param array<string, mixed>|null                                                                                                                    $omitted        Declared omissions; null means none were declared.
+     * @param list<array{role: string, content: string, class: value-of<WindowMessageClass>}>|null                                                         $window         Logical window declared by its composer, separate from the provider payload.
+     * @param array<string,mixed>|null                                                                                                                     $responseFormat Explicit provider-wire output format, when observed.
+     * @param array<string,mixed>|null                                                                                                                     $outputBudget   Output-limit fields exactly as observed, not inferred defaults.
+     * @param array<string,mixed>|null                                                                                                                     $thinking       Explicit provider thinking object, without inferred defaults.
      */
     private function __construct(
         public readonly string $endpoint,
@@ -104,6 +104,11 @@ final class ModelCallIntake
             // en vez de copiarlo ahorra 73 % del suyo. El stream queda 14 % MÁS CHICO que antes y
             // además auditable (`evidence/0222` y `0223`).
             $message = ['role' => $rol, 'content' => $contenido];
+            // Preserve provider content-block arrays verbatim (e.g. Anthropic tool_use / tool_result blocks)
+            // without rewriting roles or flattening structured results into empty strings.
+            if (\is_array($m['content'] ?? null)) {
+                $message['content_blocks'] = $m['content'];
+            }
             // Keep provider call provenance exactly as observed, never inferred from content.
             // Consumers must validate shape and ordering before using these optional fields.
             foreach (['tool_calls', 'tool_call_id', 'name'] as $field) {

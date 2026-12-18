@@ -100,4 +100,46 @@ final class ModelCallProvenanceTest extends TestCase
             unlink($path);
         }
     }
+
+    /** Anthropic Messages content blocks (tool_use and tool_result) survive intake and FileEventStore round-trip verbatim. */
+    public function testAnthropicContentBlocksSurviveIntakeAndEventStoreRoundTrip(): void
+    {
+        $assistantBlocks = [
+            ['type' => 'text', 'text' => 'Reading facts.json'],
+            ['type' => 'tool_use', 'id' => 'toolu_01', 'name' => 'source_page', 'input' => ['path' => 'facts.json']],
+        ];
+        $toolResultBlocks = [
+            ['type' => 'tool_result', 'tool_use_id' => 'toolu_01', 'content' => '{"ok":true,"content":"{\"count\":7}\n"}'],
+        ];
+        $intake = ModelCallIntake::fromChannelPayload('https://api.anthropic.com/v1/messages', [
+            'model' => 'claude-test',
+            'messages' => [
+                ['role' => 'user', 'content' => 'Inspect facts.json'],
+                ['role' => 'assistant', 'content' => $assistantBlocks],
+                ['role' => 'user', 'content' => $toolResultBlocks],
+            ],
+        ]);
+
+        self::assertSame([
+            ['role' => 'user', 'content' => 'Inspect facts.json'],
+            ['role' => 'assistant', 'content' => '', 'content_blocks' => $assistantBlocks],
+            ['role' => 'user', 'content' => '', 'content_blocks' => $toolResultBlocks],
+        ], $intake->messages);
+
+        $path = tempnam(sys_get_temp_dir(), 'milpa-intake-anthropic-');
+        self::assertIsString($path);
+        try {
+            $store = new SessionStore(new FileEventStore($path));
+            $store->start('anthropic-provenance', 'Observe Anthropic tool blocks.');
+            $store->recordModelCall('anthropic-provenance', $intake);
+            unset($store);
+
+            $reopened = new SessionStore(new FileEventStore($path));
+            $events = array_values(array_filter($reopened->stream('anthropic-provenance'), static fn ($event): bool => $event->type === 'session.model_called'));
+            self::assertCount(1, $events);
+            self::assertSame($intake->messages, $events[0]->payload['messages']);
+        } finally {
+            unlink($path);
+        }
+    }
 }
