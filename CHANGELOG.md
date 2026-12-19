@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.0](https://github.com/getmilpa/agent/compare/v0.54.0...v0.55.0) (2026-12-19)
+
+### Features
+
+* Open original, versioned or mixed session ledgers with `SessionFile::open()`. The model messages and the logical window are decoded independently before session facts are computed.
+* Require `milpa/event-store` 0.6 or later on the 0.x line. New rows keep the original format by default. The optional `writeV2` argument is for use after every reader of the ledger supports versioned records.
+
 ## [0.54.0](https://github.com/getmilpa/agent/compare/v0.53.8...v0.54.0) (2026-12-18)
 
 ### Features
