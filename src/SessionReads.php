@@ -17,6 +17,7 @@ namespace Milpa\Agent;
 use Milpa\EventStore\Event;
 use Milpa\EventStore\EventStoreInterface;
 use Milpa\EventStore\FirstEventInterface;
+use Milpa\EventStore\ProjectedReplayInterface;
 
 /**
  * Read-side queries over a borrowed event store. Only the reducer needs the state inputs.
@@ -36,7 +37,8 @@ final readonly class SessionReads
     /** Reduce one existing stream. An unknown id must remain distinguishable from an idle session. */
     public function load(string $id): ?Session
     {
-        $events = $this->events->replay(SessionStore::PREFIX . $id);
+        $stream = SessionStore::PREFIX . $id;
+        $events = $this->inputs($stream)[$stream] ?? [];
 
         return $events === [] ? null : $this->reducer->reduce($id, $events);
     }
@@ -50,7 +52,7 @@ final readonly class SessionReads
     public function all(): array
     {
         $sessions = [];
-        foreach ($this->events->replayAll() as $stream => $events) {
+        foreach ($this->inputs(null) as $stream => $events) {
             if ($events !== [] && str_starts_with((string) $stream, SessionStore::PREFIX)) {
                 $id = substr($stream, \strlen(SessionStore::PREFIX));
                 $sessions[$id] = $this->reducer->reduce($id, $events);
@@ -58,6 +60,22 @@ final readonly class SessionReads
         }
 
         return $sessions;
+    }
+
+    /**
+     * Model input belongs to the audit trail and the observation, while the reducer only needs
+     * its place in the stream. Never expose this projection through SessionStore::stream().
+     * Stores predating the optional capability keep their original one-stream and bulk reads.
+     *
+     * @return array<string, list<Event>>
+     */
+    private function inputs(?string $stream): array
+    {
+        if (interface_exists(ProjectedReplayInterface::class) && $this->events instanceof ProjectedReplayInterface) {
+            return $this->events->replayWithoutPayload(SessionEvent::ModelCalled->value, $stream);
+        }
+
+        return $stream === null ? $this->events->replayAll() : [$stream => $this->events->replay($stream)];
     }
 
     /**
