@@ -171,12 +171,7 @@ final readonly class SessionFacts
             return $this->notFound('name the artifact to recover its last call');
         }
 
-        for ($i = \count($this->events) - 1; $i >= 0; --$i) {
-            $event = $this->events[$i];
-            if ($event->type !== SessionEvent::ToolCalled->value || ! $this->matchesArtifact($event, $artifact)) {
-                continue;
-            }
-
+        foreach ($this->recentCalls($artifact) as $event) {
             return $this->callAnswer($event, $artifact);
         }
 
@@ -202,19 +197,7 @@ final readonly class SessionFacts
             return $this->notFound('an artifact filter cannot be empty');
         }
 
-        for ($i = \count($this->events) - 1; $i >= 0; --$i) {
-            $event = $this->events[$i];
-            if ($event->type !== SessionEvent::ToolCalled->value) {
-                continue;
-            }
-            $tool = $event->payload['tool'] ?? null;
-            if (! \is_string($tool) || $tool !== $operation) {
-                continue;
-            }
-            if ($artifact !== null && ! $this->matchesArtifact($event, $artifact)) {
-                continue;
-            }
-
+        foreach ($this->recentCalls($artifact, $operation) as $event) {
             return $this->callAnswer($event, $artifact);
         }
 
@@ -239,19 +222,12 @@ final readonly class SessionFacts
             return $this->notFound('name the artifact whose verification should be recovered');
         }
 
-        for ($i = \count($this->events) - 1; $i >= 0; --$i) {
-            $event = $this->events[$i];
-            if ($event->type !== SessionEvent::ToolCalled->value || ! $this->matchesArtifact($event, $artifact)) {
-                continue;
-            }
-
+        foreach ($this->recentCalls($artifact) as $event) {
             $result = $this->decodeResult($event->payload['result'] ?? '');
-            $declaration = $this->verificationDeclaration($event, $result);
-            if ($declaration === null) {
+            $verification = $this->verificationDetails($event, $result);
+            if ($verification === null) {
                 continue;
             }
-
-            $detail = $this->boundedValue($declaration['detail'], self::MAX_DETAIL_CHARS);
 
             return [
                 'ok' => true,
@@ -260,10 +236,7 @@ final readonly class SessionFacts
                 'verification' => [
                     'seq' => $event->seq,
                     'operation' => \is_string($event->payload['tool'] ?? null) ? $event->payload['tool'] : '?',
-                    'verified' => $declaration['verified'],
-                    'detail' => $detail['value'],
-                    'detailChars' => $detail['chars'],
-                    'detailTruncated' => $detail['truncated'],
+                    ...$verification,
                     'evidence' => ['event' => SessionEvent::ToolCalled->value, 'seq' => $event->seq],
                 ],
             ];
@@ -315,11 +288,7 @@ final readonly class SessionFacts
             return $this->notFound('name the predicate and the subject whose evidence receipt should be recovered');
         }
 
-        for ($i = \count($this->events) - 1; $i >= 0; --$i) {
-            $event = $this->events[$i];
-            if ($event->type !== SessionEvent::ToolCalled->value) {
-                continue;
-            }
+        foreach ($this->recentCalls() as $event) {
             $payload = $event->payload;
             $decoded = $this->decodeResult($payload['result'] ?? '');
             if (! \is_array($decoded) || ! $this->callSucceeded($payload, $decoded)) {
@@ -786,42 +755,12 @@ final readonly class SessionFacts
     /** @return array<string, mixed> */
     private function operationalCall(Event $event, int $asOfSeq, bool $coveredByCompaction): array
     {
-        $payload = $event->payload;
-        $decoded = $this->decodeResult($payload['result'] ?? '');
-        $result = $this->resultProjection(
-            $payload['result'] ?? '',
-            \is_int($payload['resultChars'] ?? null) ? $payload['resultChars'] : null,
-            self::MAX_COMPACTED_RESULT_CHARS,
-        );
+        $decoded = $this->decodeResult($event->payload['result'] ?? '');
+        $call = $this->callFields($event, $decoded, summary: true);
         $artifacts = array_values(array_unique($this->artifactIdentities($event), \SORT_REGULAR));
-        $verification = null;
-        $declaration = $this->verificationDeclaration($event, $decoded);
-        if ($declaration !== null) {
-            $detail = $this->boundedValue($declaration['detail'], self::MAX_DETAIL_CHARS);
-            $verification = [
-                'verified' => $declaration['verified'],
-                'detail' => $detail['value'],
-                'detailChars' => $detail['chars'],
-                'detailTruncated' => $detail['truncated'],
-            ];
-        }
-
-        $call = [
-            'seq' => $event->seq,
-            'operation' => \is_string($payload['tool'] ?? null) ? $payload['tool'] : '?',
-            'target' => $this->targetArguments($payload['arguments'] ?? null),
-            'succeeded' => $this->callSucceeded($payload, $decoded),
-            'mutating' => ($payload['mutating'] ?? false) === true,
-            'awaitingConfirmation' => \is_bool($payload['awaitingConfirmation'] ?? null)
-                ? $payload['awaitingConfirmation']
-                : null,
-            'resultSummary' => $result['value'],
-            'resultChars' => $result['declaredChars'],
-            'resultStoredChars' => $result['storedChars'],
-            'resultSummaryChars' => $result['returnedChars'],
-            'resultTruncated' => $result['truncated'],
+        $call += [
             'artifacts' => $artifacts,
-            'verification' => $verification,
+            'verification' => $this->verificationDetails($event, $decoded),
             'stillCurrent' => $artifacts === [] ? null : ! $this->hasLaterCallForAny($event, $artifacts),
             'currentScope' => $artifacts === [] ? 'unknown' : 'latest_recorded_call',
             'currentAsOfSeq' => $asOfSeq,
@@ -830,8 +769,8 @@ final readonly class SessionFacts
         ];
         // Keep the bounded projection and its recovery distinction together. A historical write
         // must not become a suggested read merely because its stored result was summarized.
-        if ($result['truncated'] === true) {
-            $call += $this->resultRecovery($payload);
+        if ($call['resultTruncated'] === true) {
+            $call += $this->resultRecovery($event->payload);
         }
 
         return $call;
@@ -927,38 +866,67 @@ final readonly class SessionFacts
         return $decisions;
     }
 
+    /** @return \Generator<int, Event> matching tool calls, newest first, without copying the stream */
+    private function recentCalls(?string $artifact = null, ?string $operation = null): \Generator
+    {
+        for ($i = \count($this->events) - 1; $i >= 0; --$i) {
+            $event = $this->events[$i];
+            if ($event->type === SessionEvent::ToolCalled->value
+                && ($operation === null || ($event->payload['tool'] ?? null) === $operation)
+                && ($artifact === null || $this->matchesArtifact($event, $artifact))
+            ) {
+                yield $event;
+            }
+        }
+    }
+
+    /** @return array<string, mixed>|null the declared verdict and its bounded detail, or null without a verdict */
+    private function verificationDetails(Event $event, mixed $decoded): ?array
+    {
+        $declaration = $this->verificationDeclaration($event, $decoded);
+        if ($declaration === null) {
+            return null;
+        }
+        $detail = $this->boundedValue($declaration['detail'], self::MAX_DETAIL_CHARS);
+
+        return [
+            'verified' => $declaration['verified'],
+            'detail' => $detail['value'],
+            'detailChars' => $detail['chars'],
+            'detailTruncated' => $detail['truncated'],
+        ];
+    }
+
+    /** @return array<string, mixed> common call fields in the order used by summaries and narrow answers */
+    private function callFields(Event $event, mixed $decoded, bool $summary): array
+    {
+        $payload = $event->payload;
+
+        return [
+            'seq' => $event->seq,
+            'operation' => \is_string($payload['tool'] ?? null) ? $payload['tool'] : '?',
+            'target' => $this->targetArguments($payload['arguments'] ?? null),
+            'succeeded' => $this->callSucceeded($payload, $decoded),
+            'mutating' => ($payload['mutating'] ?? false) === true,
+            'awaitingConfirmation' => \is_bool($payload['awaitingConfirmation'] ?? null)
+                ? $payload['awaitingConfirmation']
+                : null,
+        ] + $this->resultProjection($event, $decoded, $summary);
+    }
+
     /** @return array<string, mixed> */
     private function callAnswer(Event $event, ?string $artifact): array
     {
         $payload = $event->payload;
         $decoded = $this->decodeResult($payload['result'] ?? '');
-        $result = $this->resultProjection(
-            $payload['result'] ?? '',
-            \is_int($payload['resultChars'] ?? null) ? $payload['resultChars'] : null,
-        );
-
         $answer = [
             'ok' => true,
             'session' => $this->session,
-            'call' => [
-                'seq' => $event->seq,
-                'operation' => \is_string($payload['tool'] ?? null) ? $payload['tool'] : '?',
-                'target' => $this->targetArguments($payload['arguments'] ?? null),
-                'succeeded' => $this->callSucceeded($payload, $decoded),
-                'mutating' => ($payload['mutating'] ?? false) === true,
-                'awaitingConfirmation' => \is_bool($payload['awaitingConfirmation'] ?? null)
-                    ? $payload['awaitingConfirmation']
-                    : null,
-                'result' => $result['value'],
-                'resultChars' => $result['declaredChars'],
-                'resultStoredChars' => $result['storedChars'],
-                'resultReturnedChars' => $result['returnedChars'],
-                'resultTruncated' => $result['truncated'],
-            ],
+            'call' => $this->callFields($event, $decoded, summary: false),
         ];
         // Narrow queries retain the same distinction as the compaction block, including when
         // the stream itself retained only part of the result.
-        if ($result['truncated'] === true) {
+        if ($answer['call']['resultTruncated'] === true) {
             $answer['call'] += $this->resultRecovery($payload);
             $answer['resultRecovery'] = self::RESULT_RECOVERY_POLICY;
         }
@@ -1056,50 +1024,29 @@ final readonly class SessionFacts
         $result = $this->decodeResult($event->payload['result'] ?? '');
         $identities = [];
 
-        switch ($tool) {
-            case 'implement':
-            case 'edit':
-                $this->addIdentity($identities, 'class', $arguments['class'] ?? null);
-                if (\is_array($result)) {
-                    $this->addIdentity($identities, 'class', $result['class'] ?? null);
-                    $this->addIdentity($identities, 'path', $result['file'] ?? null);
-                }
-
-                break;
-
-            case 'make':
-                $this->addIdentity($identities, 'name', $arguments['name'] ?? null);
-                if (\is_array($result) && \is_array($result['files'] ?? null)) {
-                    foreach ($result['files'] as $file) {
-                        if (\is_array($file)) {
-                            $this->addIdentity($identities, 'path', $file['path'] ?? null);
-                        }
+        [$argument, $fields] = match ($tool) {
+            'implement', 'edit' => ['class', ['class' => 'class', 'file' => 'path']],
+            'validate' => ['target', ['target' => 'target', 'manifest' => 'path']],
+            'make' => ['name', []],
+            'artifact_contract', 'artifact:contract', 'artifact.contract' => [
+                'name', ['class' => 'class', 'name' => 'name', 'file' => 'path', 'path' => 'path'],
+            ],
+            default => [null, []],
+        };
+        if ($argument !== null) {
+            $this->addIdentity($identities, $argument, $arguments[$argument] ?? null);
+        }
+        if (\is_array($result)) {
+            foreach ($fields as $field => $kind) {
+                $this->addIdentity($identities, $kind, $result[$field] ?? null);
+            }
+            if ($tool === 'make' && \is_array($result['files'] ?? null)) {
+                foreach ($result['files'] as $file) {
+                    if (\is_array($file)) {
+                        $this->addIdentity($identities, 'path', $file['path'] ?? null);
                     }
                 }
-
-                break;
-
-            case 'validate':
-                $this->addIdentity($identities, 'target', $arguments['target'] ?? null);
-                if (\is_array($result)) {
-                    $this->addIdentity($identities, 'target', $result['target'] ?? null);
-                    $this->addIdentity($identities, 'path', $result['manifest'] ?? null);
-                }
-
-                break;
-
-            case 'artifact_contract':
-            case 'artifact:contract':
-            case 'artifact.contract':
-                $this->addIdentity($identities, 'name', $arguments['name'] ?? null);
-                if (\is_array($result)) {
-                    $this->addIdentity($identities, 'class', $result['class'] ?? null);
-                    $this->addIdentity($identities, 'name', $result['name'] ?? null);
-                    $this->addIdentity($identities, 'path', $result['file'] ?? null);
-                    $this->addIdentity($identities, 'path', $result['path'] ?? null);
-                }
-
-                break;
+            }
         }
 
         return $identities;
@@ -1155,34 +1102,35 @@ final readonly class SessionFacts
     }
 
     /**
-     * @return array{value: mixed, declaredChars: int|null, storedChars: int, returnedChars: int, truncated: bool|null}
+     * @return array<string, mixed> result fields with the original distinction between unknown and known truncation
      */
-    private function resultProjection(mixed $result, ?int $declaredChars, int $limit = self::MAX_RESULT_CHARS): array
+    private function resultProjection(Event $event, mixed $decoded, bool $summary): array
     {
-        if (\is_string($result)) {
-            $raw = $result;
-        } else {
-            $encoded = json_encode($result, \JSON_UNESCAPED_UNICODE | \JSON_UNESCAPED_SLASHES);
-            $raw = \is_string($encoded) ? $encoded : '';
+        [$valueKey, $returnedKey, $limit] = $summary
+            ? ['resultSummary', 'resultSummaryChars', self::MAX_COMPACTED_RESULT_CHARS]
+            : ['result', 'resultReturnedChars', self::MAX_RESULT_CHARS];
+        $bounded = $this->boundedValue($event->payload['result'] ?? '', $limit);
+        $declared = $event->payload['resultChars'] ?? null;
+        $declared = \is_int($declared) ? $declared : null;
+        $truncated = $declared === null ? null : $declared > $bounded['chars'];
+        $returnedChars = $bounded['chars'];
+        if ($bounded['truncated']) {
+            $decoded = $bounded['value'];
+            $returnedChars = mb_strlen($decoded);
+            $truncated = true;
         }
 
-        $storedChars = mb_strlen($raw);
-        $projectionCut = $storedChars > $limit;
-        $returned = $projectionCut ? mb_substr($raw, 0, $limit) : $this->decodeResult($result);
-        $returnedChars = $projectionCut ? mb_strlen($returned) : $storedChars;
-        $cutBeforeStore = $declaredChars === null ? null : $declaredChars > $storedChars;
-
         return [
-            'value' => $returned,
-            'declaredChars' => $declaredChars,
-            'storedChars' => $storedChars,
-            'returnedChars' => $returnedChars,
-            'truncated' => $projectionCut ? true : $cutBeforeStore,
+            $valueKey => $decoded,
+            'resultChars' => $declared,
+            'resultStoredChars' => $bounded['chars'],
+            $returnedKey => $returnedChars,
+            'resultTruncated' => $truncated,
         ];
     }
 
     /**
-     * @return array{value: mixed, chars: int, truncated: bool}
+     * @return array{value: string, chars: int, truncated: true}|array{value: mixed, chars: int, truncated: false}
      */
     private function boundedValue(mixed $value, int $limit): array
     {

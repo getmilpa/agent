@@ -22,7 +22,7 @@
   "require": {
     "php": ">=8.3",
     "milpa/command": ">=0.25.1 <1.0",
-    "milpa/event-store": ">=0.4 <1.0",
+    "milpa/event-store": ">=0.6 <1.0",
     "symfony/polyfill-mbstring": "^1.28"
   },
   "require-dev": {
