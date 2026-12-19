@@ -16,7 +16,6 @@ namespace Milpa\Agent;
 
 use Milpa\EventStore\Event;
 use Milpa\EventStore\EventStoreInterface;
-use Milpa\EventStore\FirstEventInterface;
 
 /**
  * Abre, continúa y reconstruye sesiones sobre un log append-only.
@@ -51,8 +50,11 @@ final readonly class SessionStore
      */
     public const PREFIX = 'agent-session:';
 
+    private SessionReads $reads;
+
     public function __construct(private EventStoreInterface $events)
     {
+        $this->reads = new SessionReads($events);
     }
 
     /**
@@ -106,45 +108,13 @@ final readonly class SessionStore
      */
     public function ceilingFor(string $id): ?AutonomyMode
     {
-        $sesion = $this->load($id);
-        if ($sesion?->parentId === null) {
-            return null;
-        }
-
-        $techo = null;
-        $visto = [$id => true];
-        $actual = $sesion->parentId;
-
-        while ($actual !== null) {
-            // Un ciclo en la filiación no puede colgar el proceso ni conceder permisos: se corta y
-            // se devuelve lo más restrictivo. Que sea imposible construirlo no lo vuelve imposible
-            // de encontrar en un stream escrito por otra versión.
-            if (isset($visto[$actual])) {
-                return AutonomyMode::Ask;
-            }
-            $visto[$actual] = true;
-
-            $padre = $this->load($actual);
-            if ($padre === null) {
-                return AutonomyMode::Ask;
-            }
-
-            $techo = $techo === null ? $padre->mode : $techo->strictest($padre->mode);
-            $actual = $padre->parentId;
-        }
-
-        return $techo;
+        return $this->reads->ceilingFor($id);
     }
 
     /** Reconstruye la sesión reproduciendo su stream; `null` si nunca se abrió. */
     public function load(string $id): ?Session
     {
-        $eventos = $this->events->replay(self::PREFIX . $id);
-        if ($eventos === []) {
-            return null;
-        }
-
-        return (new SessionReducer())->reduce($id, $eventos);
+        return $this->reads->load($id);
     }
 
     /**
@@ -171,17 +141,7 @@ final readonly class SessionStore
      */
     public function opening(string $id): ?Event
     {
-        $stream = self::PREFIX . $id;
-        if ($this->events instanceof FirstEventInterface) {
-            return $this->events->first($stream, SessionEvent::Started->value);
-        }
-        foreach ($this->events->replay($stream) as $event) {
-            if ($event->type === SessionEvent::Started->value) {
-                return $event;
-            }
-        }
-
-        return null;
+        return $this->reads->opening($id);
     }
 
     /**
@@ -197,18 +157,7 @@ final readonly class SessionStore
      */
     public function loadAll(): array
     {
-        $sesiones = [];
-        $reducer = new SessionReducer();
-        foreach ($this->events->replayAll() as $stream => $eventos) {
-            if (!str_starts_with($stream, self::PREFIX) || $eventos === []) {
-                continue;
-            }
-
-            $id = substr($stream, \strlen(self::PREFIX));
-            $sesiones[$id] = $reducer->reduce($id, $eventos);
-        }
-
-        return $sesiones;
+        return $this->reads->all();
     }
 
     /**
@@ -218,14 +167,7 @@ final readonly class SessionStore
      */
     public function ids(): array
     {
-        $ids = [];
-        foreach ($this->events->streams() as $stream) {
-            if (str_starts_with($stream, self::PREFIX)) {
-                $ids[] = substr($stream, \strlen(self::PREFIX));
-            }
-        }
-
-        return $ids;
+        return $this->reads->ids();
     }
 
     /** Apenda un turno de la conversación. */
@@ -305,7 +247,7 @@ final readonly class SessionStore
         // tenerlo cuando lo necesita. Apendarlo después dejaría la primera llamada de cada prompt
         // irresoluble para un lector honesto, que es justo la propiedad que esto viene a dar.
         $ref = $intake->systemRef();
-        if ($ref !== null && $this->systemVigente($id) !== $ref) {
+        if ($ref !== null && $this->reads->systemRef($id) !== $ref) {
             $this->append($id, SessionEvent::SystemSet, ['ref' => $ref, 'system' => $intake->system]);
         }
 
@@ -340,25 +282,6 @@ final readonly class SessionStore
     public function recordModelReasoning(string $id, string $reasoning): void
     {
         $this->append($id, SessionEvent::ModelReasoned, ['reasoning' => $reasoning]);
-    }
-
-    /**
-     * La referencia del `system` que esta sesión ya declaró, o `null` si todavía no declara ninguno.
-     *
-     * Se pregunta al stream DE ESTA SESIÓN y a ningún otro. Compartir la respuesta entre sesiones
-     * ahorraría un evento y rompería lo único que este diseño promete: que una sesión leída aislada se
-     * reconstruye. La segunda sesión resolvería contra un hecho que su propio canal no contiene.
-     */
-    private function systemVigente(string $id): ?string
-    {
-        $ultima = null;
-        foreach ($this->events->replay(self::PREFIX . $id) as $evento) {
-            if ($evento->type === SessionEvent::SystemSet->value) {
-                $ultima = \is_string($evento->payload['ref'] ?? null) ? $evento->payload['ref'] : $ultima;
-            }
-        }
-
-        return $ultima;
     }
 
     /**
@@ -564,6 +487,18 @@ final readonly class SessionStore
         $this->writeTodo($id, $todo);
     }
 
+    /** Read the existing card from the same snapshot used for its version or its evidence. */
+    private static function findTodo(?Session $session, string $id): ?Todo
+    {
+        foreach ($session->todos ?? [] as $todo) {
+            if ($todo->id === $id) {
+                return $todo;
+            }
+        }
+
+        return null;
+    }
+
     /**
      * The one writer of `session.todo_changed`, shared by {@see setTodo()} and {@see completeTodo()}.
      *
@@ -575,14 +510,7 @@ final readonly class SessionStore
     private function writeTodo(string $id, Todo $todo): void
     {
         $session = $this->load($id);
-        $previo = null;
-        foreach ($session instanceof Session ? $session->todos : [] as $t) {
-            if ($t->id === $todo->id) {
-                $previo = $t;
-
-                break;
-            }
-        }
+        $previo = self::findTodo($session, $todo->id);
 
         $cambio = $previo === null
             || $previo->status !== $todo->status
@@ -595,12 +523,12 @@ final readonly class SessionStore
             // CUÁNTAS MUTACIONES LLEVABA LA SESIÓN cuando esta tarjeta se tocó por última vez. Es el
             // dato que permite preguntar después, sin cooperación de nadie: ¿cuántas cosas cambiaron
             // en el mundo desde que nadie mira esta tarjeta?
-            'mutationsAt' => $session instanceof Session ? $session->mutations : 0,
+            'mutationsAt' => $session->mutations ?? 0,
             // CÓMO NACIÓ, derivado y no preguntado. Sólo al nacer: un movimiento posterior no tiene
             // origen, tiene un `from` — y ponerle uno sería reescribir cómo apareció cada vez que se
             // mueve ({@see TodoOrigin}).
             'origin' => $previo === null
-                ? TodoOrigin::derive($todo->status, $session instanceof Session ? $session->toolCalls : 0)->value
+                ? TodoOrigin::derive($todo->status, $session->toolCalls ?? 0)->value
                 : null,
             // WHICH GENERATION OF THE PLAN THIS CARD BELONGS TO.
             //
@@ -613,12 +541,10 @@ final readonly class SessionStore
             // happening is all six being presented as current — and that is fixed where the board
             // spec already says everything lives: «the board holds no state; what you see is the
             // fold of the stream».
-            'planVersion' => $session instanceof Session ? $session->planVersion : 0,
+            'planVersion' => $session->planVersion ?? 0,
             // AND THE BIRTH ONE, fixed once and never touched again — the same treatment `origin`
             // gets. Without it there is no way to ask whether two cards are one task restated.
-            'bornInPlan' => $previo === null
-                ? ($session instanceof Session ? $session->planVersion : 0)
-                : $previo->bornInPlan,
+            'bornInPlan' => $previo === null ? ($session->planVersion ?? 0) : $previo->bornInPlan,
             // A qué versión de ESTA tarjeta reemplaza. `null` al nacer: no reemplaza a nadie.
             'supersedes' => $cambio && $previo !== null ? $previo->version : null,
             // DE DÓNDE VIENE. Es el dato que el tablero necesita para pintar un movimiento y el que
@@ -686,15 +612,7 @@ final readonly class SessionStore
             );
         }
 
-        $session = $this->load($id);
-        $tarjeta = null;
-        foreach ($session instanceof Session ? $session->todos : [] as $t) {
-            if ($t->id === $todoId) {
-                $tarjeta = $t;
-
-                break;
-            }
-        }
+        $tarjeta = self::findTodo($this->load($id), $todoId);
 
         if ($tarjeta === null) {
             throw new \InvalidArgumentException(sprintf(
@@ -721,9 +639,7 @@ final readonly class SessionStore
      */
     public function evidenceFor(string $id, string $todoId): array
     {
-        $session = $this->load($id);
-
-        return $session instanceof Session ? $session->evidenceFor($todoId) : [];
+        return $this->load($id)?->evidenceFor($todoId) ?? [];
     }
 
     /** Levanta la mano: la sesión queda en pausa hasta que alguien conteste (P16.4). */
@@ -1195,7 +1111,7 @@ final readonly class SessionStore
         // de una ausencia ({@see TodoDisposition}).
         $sesion = $this->load($id);
         $abiertas = [];
-        foreach ($this->openTodos($id) as $todo) {
+        foreach ($sesion?->pendingTodos() ?? [] as $todo) {
             $abiertas[] = [
                 'id' => $todo->id,
                 'status' => $todo->status->value,
@@ -1207,7 +1123,7 @@ final readonly class SessionStore
                 // `0` es una tarjeta que quedó abierta y sobre la que no pasó nada más — no hay nada
                 // que explicar. Un número alto es el sistema diciendo: cambiaron siete cosas y esta
                 // tarjeta no se movió ni se cerró. No dice que esté mal, dice que no se explicó.
-                'mutationsSince' => max(0, ($sesion instanceof Session ? $sesion->mutations : 0) - $todo->mutationsAt),
+                'mutationsSince' => max(0, $sesion->mutations - $todo->mutationsAt),
             ];
         }
 
@@ -1253,14 +1169,9 @@ final readonly class SessionStore
      */
     public function timeline(string $id, int $since = 0): array
     {
-        $eventos = [];
-        foreach ($this->events->replay(self::PREFIX . $id) as $evento) {
-            if ($evento->seq > $since) {
-                $eventos[] = $evento;
-            }
-        }
+        $events = array_filter($this->stream($id), static fn (Event $event): bool => $event->seq > $since);
 
-        return (new SessionProjector())->projectAll($eventos);
+        return (new SessionProjector())->projectAll(array_values($events));
     }
 
     /**
@@ -1273,15 +1184,7 @@ final readonly class SessionStore
      */
     public function openTodos(string $id): array
     {
-        $sesion = $this->load($id);
-        $abiertas = [];
-        foreach ($sesion instanceof Session ? $sesion->todos : [] as $todo) {
-            if ($todo->status !== TodoStatus::Done) {
-                $abiertas[] = $todo;
-            }
-        }
-
-        return $abiertas;
+        return $this->load($id)?->pendingTodos() ?? [];
     }
 
     /**
