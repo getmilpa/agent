@@ -37,10 +37,10 @@ composer require milpa/agent
 ## The shape
 
 ```php
+use Milpa\Agent\SessionFile;
 use Milpa\Agent\SessionStore;
-use Milpa\EventStore\FileEventStore;
 
-$sessions = new SessionStore(new FileEventStore(__DIR__ . '/var/agent-sessions.jsonl'));
+$sessions = new SessionStore(SessionFile::open(__DIR__ . '/var/agent-sessions.jsonl'));
 
 $sessions->start('migrate-inventory', 'move the Inventario plugin to sqlite');
 $sessions->recordTurn('migrate-inventory', 'user', 'start with the repository');
@@ -53,6 +53,10 @@ $session->window();           // provider messages: summary + current state + re
 $session->classifiedWindow(); // the same window with summary / briefing / turn declarations
 $session->isRunnable();
 ```
+
+`SessionFile::open()` lets the file reader share repeated entries in each session's
+`messages` and `window` lists. The state fold can omit model inputs while observations
+and raw streams still see the full event. Older stores use ordinary replay.
 
 `ModelCallIntake::fromChannelPayload()` retains provider output-limit fields in `outputBudget`:
 `max_completion_tokens` and `max_tokens`, with their exact observed values. Absence stays absent;

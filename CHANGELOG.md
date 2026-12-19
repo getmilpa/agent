@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.54.0](https://github.com/getmilpa/agent/compare/v0.53.8...v0.54.0) (2026-12-18)
+
+### Features
+
+* Open a session ledger through `SessionFile::open()` to share repeated message and window entries within each session on supported file readers.
+* Omit model call payloads when reducing session state on stores with projected replay. Observations, raw streams, event order and timestamps stay intact. Stores implementing the original interface continue to use full replay.
+
 ## [0.53.8](https://github.com/getmilpa/agent/compare/v0.53.7...v0.53.8) (2026-12-18)
 
 ### Bug Fixes
