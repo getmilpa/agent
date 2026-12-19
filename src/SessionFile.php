@@ -15,22 +15,18 @@ declare(strict_types=1);
 namespace Milpa\Agent;
 
 use Milpa\EventStore\FileEventStore;
-use Milpa\EventStore\ProjectedReplayInterface;
 
 /**
- * Open a file ledger with the sharing policy for session events. Provider messages and the
- * logical window have separate meanings. They can reuse repeated list items within each field
- * without ever changing what a caller sees or what the writer persists (decision 0653).
+ * Keep provider messages and the logical window independent in both physical formats.
+ * Every reader understands mixed logs. New rows use the original wire format by default.
  */
 final class SessionFile
 {
-    /** The original single-argument constructor remains sufficient with an older event store. */
-    public static function open(string $path): FileEventStore
+    /** Opt in to adaptive list deltas only when all consumers can read them. */
+    public static function open(string $path, bool $writeV2 = false): FileEventStore
     {
-        $options = interface_exists(ProjectedReplayInterface::class)
-            ? ['internLists' => [SessionEvent::ModelCalled->value => ['messages', 'window']]]
-            : [];
+        $lists = [SessionEvent::ModelCalled->value => ['messages', 'window']];
 
-        return new FileEventStore($path, ...$options);
+        return new FileEventStore($path, internLists: $lists, deltaLists: $lists, writeV2: $writeV2);
     }
 }
