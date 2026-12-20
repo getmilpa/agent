@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.1](https://github.com/getmilpa/agent/compare/v0.55.0...v0.55.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **agent:** use committed sequence numbers for session writes ([#153](https://github.com/getmilpa/agent/issues/153)) ([3adaa5c](https://github.com/getmilpa/agent/commit/3adaa5caa544814eed2be863ab336586368d7bdf))
+
 ## [0.55.0](https://github.com/getmilpa/agent/compare/v0.54.0...v0.55.0) (2026-12-19)
 
 ### Features
