@@ -25,6 +25,7 @@ use Milpa\EventStore\Event;
 use Milpa\EventStore\EventStoreInterface;
 use Milpa\EventStore\InMemoryEventStore;
 use Milpa\EventStore\ProjectedReplayInterface;
+use Milpa\EventStore\SequentialAppendInterface;
 use PHPUnit\Framework\TestCase;
 
 /** The optional reducer input must never escape through an audit or observation read. */
@@ -40,6 +41,55 @@ final class SessionFileTest extends TestCase
     protected function tearDown(): void
     {
         @unlink($this->path);
+    }
+
+    public function testAToolCallCitesTheNumberReturnedByTheWriter(): void
+    {
+        $stream = SessionStore::PREFIX . 's';
+        if (interface_exists(SequentialAppendInterface::class)) {
+            $events = $this->createMock(SequentialAppendInterface::class);
+            $events->expects(self::never())->method('nextSeq');
+            $events->expects(self::never())->method('append');
+            $events->expects(self::once())->method('appendNext')
+                ->with($stream, SessionEvent::ToolCalled->value, self::callback(static fn (array $p): bool => $p['tool'] === 'read'))
+                ->willReturnCallback(static fn (string $id, string $type, array $payload): Event => new Event($id, $type, $payload, 87));
+        } else {
+            $events = new InMemoryEventStore();
+            $events->append(new Event('other', 'import', [], 86));
+        }
+
+        self::assertSame(87, (new SessionStore($events))->recordToolCall('s', 'read', [], 'done'));
+    }
+
+    public function testAThirdPartyStoreKeepsItsOriginalTwoStepProtocol(): void
+    {
+        $events = $this->createMock(EventStoreInterface::class);
+        $events->expects(self::once())->method('nextSeq')->willReturn(35);
+        $events->expects(self::once())->method('append')->with(self::callback(
+            static fn (Event $event): bool =>
+            $event->seq === 35 && $event->streamId === SessionStore::PREFIX . 's'
+            && $event->type === SessionEvent::ToolCalled->value && $event->payload['tool'] === 'read'
+        ));
+
+        self::assertSame(35, (new SessionStore($events))->recordToolCall('s', 'read', [], 'done'));
+    }
+
+    public function testAFailedAtomicWriteIsNeverRetriedWithASecondNumber(): void
+    {
+        $events = interface_exists(SequentialAppendInterface::class)
+            ? $this->createMock(SequentialAppendInterface::class)
+            : $this->createMock(EventStoreInterface::class);
+        if ($events instanceof SequentialAppendInterface) {
+            $events->expects(self::never())->method('append');
+            $events->expects(self::never())->method('nextSeq');
+            $events->expects(self::once())->method('appendNext')->willThrowException(new \RuntimeException('write failed'));
+        } else {
+            $events->expects(self::once())->method('nextSeq')->willReturn(1);
+            $events->expects(self::once())->method('append')->willThrowException(new \RuntimeException('write failed'));
+        }
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('write failed');
+        (new SessionStore($events))->start('s', 'write');
     }
 
     public function testFileAndMemoryRecoverTheSameStateAndAllTheOriginalFacts(): void

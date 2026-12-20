@@ -105,6 +105,24 @@ final class ExecutionRecordedTest extends TestCase
         self::assertNull($payload['authorized_by'], 'an effect no consent covered says so, and does not stay silent');
     }
 
+    public function testLocationFieldOrderIsStableAndTheStateOrderIsPreserved(): void
+    {
+        $events = new InMemoryEventStore();
+        $store = new SessionStore($events);
+        $store->start('s1', 'restore a file');
+        $state = [
+            ['path' => 'b', 'before' => null, 'after' => 'new'],
+            ['path' => 'a', 'before' => 'old', 'after' => null],
+        ];
+        $store->recordExecution('s1', 'restore', null, 'agent', null, 'sha256:def', [
+            'pre_image' => null, 'changed' => true, 'state' => $state, 'confined' => false, 'environment' => 'house',
+        ]);
+
+        $payload = $this->lastExecutionPayload($events);
+        self::assertSame(['environment', 'confined', 'state', 'changed', 'pre_image'], \array_slice(array_keys($payload), 0, 5));
+        self::assertSame($state, $payload['state']);
+    }
+
     /** An already unverified principal is not promoted by the act of executing. */
     public function testExecutingNeverRaisesVerification(): void
     {
@@ -202,6 +220,8 @@ final class ExecutionRecordedTest extends TestCase
     public static function malformed(): iterable
     {
         $good = ['environment' => 'house', 'confined' => true, 'changed' => true, 'pre_image' => null, 'state' => [['path' => 'var/a.json', 'before' => 'sha256:a', 'after' => 'sha256:b']]];
+        yield 'replacement for an absent pre-image' => [array_diff_key($good, ['pre_image' => 1]) + ['extra' => null]];
+        yield 'invalid row after a valid entry' => [['state' => [...$good['state'], 'bad']] + $good];
         yield 'no environment' => [array_diff_key($good, ['environment' => 1])];
         yield 'an environment that is not a word' => [['environment' => ['house']] + $good];
         yield 'an empty environment' => [['environment' => ''] + $good];
