@@ -1191,14 +1191,6 @@ final readonly class SessionStore
      */
     private function append(string $id, SessionEvent $type, array $payload): int
     {
-        $seq = $this->events->nextSeq();
-        $this->events->append(new Event(
-            streamId: self::PREFIX . $id,
-            type: $type->value,
-            payload: $payload,
-            seq: $seq,
-        ));
-
-        return $seq;
+        return SessionWriter::append($this->events, self::PREFIX . $id, $type, $payload);
     }
 }
