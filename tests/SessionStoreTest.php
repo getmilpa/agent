@@ -1015,6 +1015,15 @@ final class SessionStoreTest extends TestCase
         self::assertSame([], $almacen->load('s1')?->removedOptions);
     }
 
+    public function testPrerequisitesKeepZeroDuplicatesAndOrderWhileDroppingBlanks(): void
+    {
+        $store = $this->store();
+        $store->start('s', 'prerequisites', AutonomyMode::Auto);
+        $store->requireFirst('s', [' plan ', '', "  \n", '0', 'plan']);
+
+        self::assertSame(['plan', '0', 'plan'], $store->load('s')?->runFirst);
+    }
+
     /**
      * AN OBLIGATION THAT WAS MET STOPS BEING ONE.
      *
