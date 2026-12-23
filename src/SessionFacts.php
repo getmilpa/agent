@@ -838,6 +838,10 @@ final readonly class SessionFacts
             $questionId = $openQuestion instanceof Event && \is_string($questionPayload['id'] ?? null)
                 ? $questionPayload['id']
                 : null;
+            $rawWhy = \is_string($questionPayload['why'] ?? null) ? $questionPayload['why'] : null;
+            $whyFields = $throughSeq === \PHP_INT_MAX
+                ? ['why' => $rawWhy]
+                : DecisionFacts::compactWhy($rawWhy);
             $decisions[] = [
                 'id' => $answerId,
                 'questionId' => $questionId,
@@ -847,7 +851,7 @@ final readonly class SessionFacts
                     : null,
                 'answer' => \is_string($event->payload['answer'] ?? null) ? $event->payload['answer'] : '',
                 'reason' => \is_string($questionPayload['reason'] ?? null) ? $questionPayload['reason'] : null,
-                'why' => \is_string($questionPayload['why'] ?? null) ? $questionPayload['why'] : null,
+                ...$whyFields,
                 'by' => \is_array($event->payload['by'] ?? null) ? $event->payload['by'] : null,
                 'executor' => \is_string($event->payload['executor'] ?? null) ? $event->payload['executor'] : null,
                 'evidence' => [
