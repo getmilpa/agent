@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.2](https://github.com/getmilpa/agent/compare/v0.55.1...v0.55.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **compaction:** bound decision why previews in operational facts ([#155](https://github.com/getmilpa/agent/issues/155)) ([9f57d41](https://github.com/getmilpa/agent/commit/9f57d41ac392b7e2893ca9842fc8fc5ec807db56))
+
 ## [0.55.1](https://github.com/getmilpa/agent/compare/v0.55.0...v0.55.1) (2026-12-20)
 
 
