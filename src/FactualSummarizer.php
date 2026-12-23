@@ -203,6 +203,11 @@ final readonly class FactualSummarizer implements Summarizer
             return $facts;
         }
 
+        $facts = DecisionFacts::compactOversized($facts);
+        if (\strlen(self::encodeFacts($facts)) <= $maxChars) {
+            return $facts;
+        }
+
         $elided = 0;
         while (self::dropOldestEntry($facts)) {
             ++$elided;
@@ -213,7 +218,12 @@ final readonly class FactualSummarizer implements Summarizer
             }
         }
 
-        return OpenTrialFacts::fit($facts, $maxChars);
+        $facts = OpenTrialFacts::fit($facts, $maxChars);
+        if (\strlen(self::encodeFacts($facts)) <= $maxChars) {
+            return $facts;
+        }
+
+        return DecisionFacts::elideWhyToFit($facts, $maxChars);
     }
 
     /**
