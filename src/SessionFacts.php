@@ -20,28 +20,10 @@ use Milpa\EventStore\EventStoreInterface;
 /**
  * Cheap, read-only answers to ordinary recovery questions over one session stream.
  *
- * This is deliberately narrower than {@see SessionObservation}: an audit needs the whole channel,
- * while recovery usually needs one result, one verification, or one decision. Every answer still
- * cites the event that supports it, and no result is cached or written anywhere.
- *
- * A tool call is called a CALL here, never an execution. `session.tool_called` carries the target and
- * result but does not prove that an effect materialised; `session.operation_executed` proves the
- * effect but carries only an arguments digest, not the target. Joining those without the digest's
- * owning recipe would manufacture a relationship the stream does not declare.
+ * Every answer cites the supporting stream event, and no result is cached or written anywhere.
  */
 final readonly class SessionFacts
 {
-    /** Argument names that identify or locate a target without returning source bodies or edit payloads. */
-    private const TARGET_ARGUMENTS = [
-        'plugin',
-        'artifact',
-        'class',
-        'name',
-        'target',
-        'path',
-        'file',
-    ];
-
     /** Maximum raw result characters returned by an ordinary recovery query. */
     private const MAX_RESULT_CHARS = 4_000;
 
@@ -56,20 +38,6 @@ final readonly class SessionFacts
         'refetch' => 'new_read_not_recorded_result',
         'reinvoke' => 'not_result_recovery',
         'admission' => 'not_evaluated',
-    ];
-
-    /**
-     * Lifecycle ranks from least to most proven. `superseded` sits below `verified` on purpose: it
-     * WAS verified and then touched again, so presenting it as still-verified would be the stale
-     * declaration this projection exists to prevent. The weakest rank wins when one todo names
-     * several artifacts — a card is only as done as its least-proven artifact.
-     */
-    private const WORK_STATE_RANK = [
-        'planned' => 0,
-        'attempted' => 1,
-        'materialized' => 2,
-        'superseded' => 3,
-        'verified' => 4,
     ];
 
     /**
@@ -90,10 +58,6 @@ final readonly class SessionFacts
     /**
      * Build the query projection over an already-replayed stream.
      *
-     * The door for a fold that is handed the events instead of the store — like
-     * {@see SessionProjector::boardCards()} — so every reader derives from ONE projection instead
-     * of growing a second translation of the same stream.
-     *
      * @param list<Event> $events the session's events in stream order
      */
     public static function fromEvents(string $session, array $events): self
@@ -103,14 +67,6 @@ final readonly class SessionFacts
 
     /**
      * Structured facts at compaction time, derived from the same stream as every query.
-     *
-     * Calls and executions remain separate. A call owns target/result data; an execution receipt owns
-     * materialisation and the arguments digest. Without a producer-declared link, combining them would
-     * turn temporal proximity into evidence. `stillCurrent` therefore describes only whether a call is
-     * the latest recorded call for its named artifact as of `asOfSeq`; execution-effect currentness is
-     * `null` because this stream declares no supersession contract for effects. Each item declares
-     * whether its sequence is behind the turn cut; facts after the cut still belong here because
-     * execution and evidence events are not turns and have no other route into the model window.
      *
      * @return array<string, mixed>
      */
@@ -148,8 +104,7 @@ final readonly class SessionFacts
             'executions' => $executions,
             'decisions' => $this->decisionsThrough($throughSeq),
             'evidence' => $evidence,
-            // Keep attempts, materialized work and changes confined to a trial distinct across cuts.
-            'workState' => $this->artifactWorkStates(),
+            'workState' => ArtifactWorkState::all($this->events),
             ...($hasTruncatedResult ? ['resultRecovery' => self::RESULT_RECOVERY_POLICY] : []),
             ...OpenTrialFacts::project($this->events, $throughSeq),
         ];
@@ -157,10 +112,6 @@ final readonly class SessionFacts
 
     /**
      * Return the last recorded tool call whose structured target names the artifact.
-     *
-     * Only target fields are returned from the arguments. A complete `implement.content`, edit
-     * pairs, and any other payload stay in the stream instead of turning a narrow query into another
-     * observation dump.
      *
      * @return array<string, mixed>
      */
@@ -180,9 +131,6 @@ final readonly class SessionFacts
 
     /**
      * Return the last result of one operation, optionally narrowed to an artifact.
-     *
-     * The outer `ok` says whether the QUERY found a fact. `call.succeeded` says whether the selected
-     * call succeeded, so a failed `implement` remains recoverable without masquerading as not-found.
      *
      * @return array<string, mixed>
      */
@@ -207,11 +155,7 @@ final readonly class SessionFacts
     }
 
     /**
-     * Return the latest EXPLICIT verification verdict recorded for an artifact.
-     *
-     * This does not inspect the filesystem and does not promote a generic `ok` into verification.
-     * It recognises only result shapes that declare the verdict: `verified`, `verify.ok`, or a
-     * validator's `checks` plus top-level `ok`. A later unrelated read does not erase that fact.
+     * Return the latest explicit verification verdict recorded for an artifact.
      *
      * @return array<string, mixed>
      */
@@ -223,7 +167,7 @@ final readonly class SessionFacts
         }
 
         foreach ($this->recentCalls($artifact) as $event) {
-            $result = $this->decodeResult($event->payload['result'] ?? '');
+            $result = ArtifactIdentity::decodeResult($event->payload['result'] ?? '');
             $verification = $this->verificationDetails($event, $result);
             if ($verification === null) {
                 continue;
@@ -246,37 +190,7 @@ final readonly class SessionFacts
     }
 
     /**
-     * Return the last recorded call whose result DECLARES a matching evidence receipt, or `ok:false`.
-     *
-     * ── THE PREDICATE DIMENSION, PRODUCER-AGNOSTIC (greenhouse decisions/0187) ───────────────────
-     *
-     * The named readers above answer «what happened to THIS artifact/operation». This one answers
-     * «what did some call DEMONSTRATE», reading a receipt a producer left in its own result: a
-     * `evidence` object carrying a `predicate` and a `subject`. It matches on those two strings and
-     * on the call having succeeded — NEVER on which tool produced the receipt. So `screen:declare`'s
-     * served receipt and any future operation that serves a screen and declares the same predicate
-     * are read the same way; the judge that consumes this owes no branch per producer.
-     *
-     * The receipt travels in the same `session.tool_called` fact every call already leaves — it is
-     * read, not indexed a second time. A failed call carries no covering receipt: a receipt is only
-     * as true as the call that returned it.
-     *
-     * ── FRESHNESS AND SCOPE (greenhouse decisions/0187, the EvidenceReceipt continuation of D-02) ──
-     *
-     * The receipt is read as an {@see EvidenceReceipt}, which adds the two dimensions D-02 deferred:
-     *
-     * - SCOPE: the lookup matches a receipt whose declared scope COVERS the queried subject, not only
-     *   one whose subject equals it. The default scope is the exact subject, so a plain D-02 receipt
-     *   keeps matching exactly; a receipt that declares a wider scope covers every reference in it.
-     * - FRESHNESS: the latest covering receipt is not trusted for being latest. Its `fresh` flag is
-     *   DERIVED by scanning the stream FORWARD for a later fact that invalidated it for the same
-     *   subject ({@see laterInvalidatorOf()}) — a `screen:forget` declaring the served predicate no
-     *   longer holds, or a failed re-declare of the same served subject. A stale receipt still
-     *   returns (`ok:true`) so the caller can name WHY it will not close a claim, carrying the seq it
-     *   was observed at, the seq that invalidated it, and the operation that did.
-     *
-     * The verdict is never read from the receipt payload: a receipt that asserts its own freshness
-     * buys nothing, because this reads later stream facts, not the field.
+     * Return the last recorded call whose result declares a matching evidence receipt, or `ok:false`.
      *
      * @return array<string, mixed>
      */
@@ -290,18 +204,16 @@ final readonly class SessionFacts
 
         foreach ($this->recentCalls() as $event) {
             $payload = $event->payload;
-            $decoded = $this->decodeResult($payload['result'] ?? '');
-            if (! \is_array($decoded) || ! $this->callSucceeded($payload, $decoded)) {
+            $decoded = ArtifactIdentity::decodeResult($payload['result'] ?? '');
+            if (!\is_array($decoded) || !ArtifactIdentity::callSucceeded($payload, $decoded)) {
                 continue;
             }
             $producer = \is_string($payload['tool'] ?? null) ? $payload['tool'] : '?';
             $receipt = EvidenceReceipt::fromEvidence($decoded['evidence'] ?? null, $producer);
-            // A covering receipt speaks to the predicate, covers the subject within its scope, and is
-            // not itself an invalidation (an anti-receipt revokes, it does not cover).
             if ($receipt === null
                 || $receipt->invalidates
-                || ! $receipt->speaksTo($predicate)
-                || ! $receipt->coversReference($subject)
+                || !$receipt->speaksTo($predicate)
+                || !$receipt->coversReference($subject)
             ) {
                 continue;
             }
@@ -335,54 +247,7 @@ final readonly class SessionFacts
     }
 
     /**
-     * The later fact that invalidated a covering receipt, or `null` when the receipt is still fresh.
-     *
-     * Scans the stream FORWARD of the receipt's seq for the first ToolCalled event that either
-     * declares an INVALIDATION of the same predicate+subject (a successful anti-receipt, e.g.
-     * `screen:forget`) or is a FAILED re-declare/supersede naming the same subject and predicate in
-     * its receipt (the model tried to re-establish it and the attempt did not hold). Both put the
-     * demonstrated state in question, so the fail-closed judge treats the standing receipt as stale.
-     *
-     * The verdict is derived here, from recorded later facts — never from a field the receipt set.
-     *
-     * @return array{seq: int, operation: string}|null
-     */
-    private function laterInvalidatorOf(int $receiptSeq, string $predicate, string $subject): ?array
-    {
-        foreach ($this->events as $event) {
-            if ($event->seq <= $receiptSeq || $event->type !== SessionEvent::ToolCalled->value) {
-                continue;
-            }
-            $payload = $event->payload;
-            $decoded = $this->decodeResult($payload['result'] ?? '');
-            if (! \is_array($decoded)) {
-                continue;
-            }
-            $receipt = EvidenceReceipt::fromEvidence($decoded['evidence'] ?? null);
-            if ($receipt === null || ! $receipt->speaksTo($predicate) || ! $receipt->coversReference($subject)) {
-                continue;
-            }
-            $succeeded = $this->callSucceeded($payload, $decoded);
-            // A successful anti-receipt revokes it; a failed attempt to re-establish it also puts the
-            // served state in question. A succeeded, non-invalidating receipt is a fresh RE-DECLARE —
-            // the latest covering receipt handled it above, so it never reaches here as this receipt.
-            if (($succeeded && $receipt->invalidates) || ! $succeeded) {
-                return [
-                    'seq' => $event->seq,
-                    'operation' => \is_string($payload['tool'] ?? null) ? $payload['tool'] : '?',
-                ];
-            }
-        }
-
-        return null;
-    }
-
-    /**
      * Return the last answered human decision and the two stream facts that evidence it.
-     *
-     * An unanswered question is not a decision. If an old or malformed stream has an answer without
-     * its question, the answer still returns with `question: null` and a null question evidence
-     * reference; the projection preserves the gap instead of inventing the missing half.
      *
      * @return array<string, mixed>
      */
@@ -403,19 +268,6 @@ final readonly class SessionFacts
     /**
      * The derived work state of every artifact this session touched, in first-touch order.
      *
-     * Each artifact carries the lifecycle the stream can PROVE: `planned` (a todo names it),
-     * `attempted` (a call targeted it), `materialized` (a mutating call's own `ok:true` result — a
-     * call that only asked for confirmation does not count), `verified` (the latest
-     * producer-declared verification verdict is positive), and `superseded` (a mutating call
-     * touched the artifact after that verification, so the verdict can no longer be presented as
-     * current). Attempted-not-materialized and done-but-unverified are therefore states, not
-     * distinctions the model must carry in its own reasoning.
-     *
-     * The derivation reads only the call channel and the todos. Execution receipts prove that
-     * SOMETHING materialised but name no artifact, and joining them here would manufacture a
-     * relationship the stream does not declare — they remain their own list in
-     * {@see operationalFacts()}, exactly as separate as they are recorded.
-     *
      * @return array<string, mixed>
      */
     public function workState(): array
@@ -423,16 +275,12 @@ final readonly class SessionFacts
         return [
             'ok' => true,
             'session' => $this->session,
-            'artifacts' => $this->artifactWorkStates(),
+            'artifacts' => ArtifactWorkState::all($this->events),
         ];
     }
 
     /**
-     * The derived work state of ONE named artifact, or `ok:false` when nothing touched or planned it.
-     *
-     * Unlike {@see workState()}, which can only enumerate identities the calls declared, this
-     * query can answer `planned` for an artifact no call touched yet: the caller names it, and a
-     * todo whose text names it too is the stream's proof that it is on the plan.
+     * The derived work state of one named artifact, or `ok:false` when nothing touched or planned it.
      *
      * @return array<string, mixed>
      */
@@ -443,24 +291,8 @@ final readonly class SessionFacts
             return $this->notFound('name the artifact whose work state should be derived');
         }
 
-        $calls = [];
-        foreach ($this->events as $event) {
-            if ($event->type === SessionEvent::ToolCalled->value && $this->matchesArtifact($event, $artifact)) {
-                $calls[] = $event;
-            }
-        }
-
-        $identities = [['kind' => 'name', 'value' => $artifact]];
-        foreach ($calls as $call) {
-            foreach ($this->artifactIdentities($call) as $identity) {
-                if (! \in_array($identity, $identities, true)) {
-                    $identities[] = $identity;
-                }
-            }
-        }
-
-        $entry = $this->workStateEntry($identities, $calls);
-        if ($calls === [] && $entry['todos'] === []) {
+        $entry = ArtifactWorkState::forArtifact($this->events, $artifact);
+        if ($entry === null) {
             return $this->notFound(sprintf('nothing touched or planned artifact "%s"', $artifact));
         }
 
@@ -473,238 +305,46 @@ final readonly class SessionFacts
     }
 
     /**
-     * The weakest derived work state among the artifacts a todo's text names, or `null` when the
-     * todo names nothing this session touched.
-     *
-     * The WEAKEST on purpose — fail closed: a card is only as done as its least-proven artifact,
-     * so a `done` over one verified and one merely attempted artifact reads `attempted`.
+     * The weakest derived work state among the artifacts a todo's text names, or `null` when none match.
      *
      * @return array{state: string, artifact: string}|null
      */
     public function workStateForTodo(string $todoId): ?array
     {
-        $weakest = null;
-        foreach ($this->artifactWorkStates() as $entry) {
-            if (! \in_array($todoId, $entry['todos'], true)) {
-                continue;
-            }
-            $rank = self::WORK_STATE_RANK[$entry['state']] ?? 0;
-            if ($weakest === null || $rank < $weakest['rank']) {
-                $weakest = ['rank' => $rank, 'state' => $entry['state'], 'artifact' => $entry['artifact']['value']];
-            }
-        }
-
-        return $weakest === null ? null : ['state' => $weakest['state'], 'artifact' => $weakest['artifact']];
+        return ArtifactWorkState::forTodo($this->events, $todoId);
     }
 
     /**
-     * One lifecycle entry per artifact the calls touched, grouped by the same identity rules every
-     * named query already uses — never by a second matching authority.
-     *
-     * @return list<array<string, mixed>>
+     * @return array{seq: int, operation: string}|null
      */
-    private function artifactWorkStates(): array
+    private function laterInvalidatorOf(int $receiptSeq, string $predicate, string $subject): ?array
     {
-        /** @var list<array{identities: list<array{kind: string, value: string}>, calls: list<Event>}> $groups */
-        $groups = [];
         foreach ($this->events as $event) {
-            if ($event->type !== SessionEvent::ToolCalled->value) {
+            if ($event->seq <= $receiptSeq || $event->type !== SessionEvent::ToolCalled->value) {
                 continue;
             }
-            $identities = array_values(array_unique($this->artifactIdentities($event), \SORT_REGULAR));
-            if ($identities === []) {
+            $payload = $event->payload;
+            $decoded = ArtifactIdentity::decodeResult($payload['result'] ?? '');
+            if (!\is_array($decoded)) {
                 continue;
             }
-
-            $home = null;
-            foreach ($groups as $i => $group) {
-                if ($this->identitiesOverlap($group['identities'], $identities)) {
-                    $home = $i;
-
-                    break;
-                }
-            }
-            if ($home === null) {
-                $groups[] = ['identities' => $identities, 'calls' => [$event]];
-
+            $receipt = EvidenceReceipt::fromEvidence($decoded['evidence'] ?? null);
+            if ($receipt === null || !$receipt->speaksTo($predicate) || !$receipt->coversReference($subject)) {
                 continue;
             }
-            foreach ($identities as $identity) {
-                if (! \in_array($identity, $groups[$home]['identities'], true)) {
-                    $groups[$home]['identities'][] = $identity;
-                }
-            }
-            $groups[$home]['calls'][] = $event;
-        }
-
-        $entries = [];
-        foreach ($groups as $group) {
-            $entries[] = $this->workStateEntry($group['identities'], $group['calls']);
-        }
-
-        return $entries;
-    }
-
-    /**
-     * Derive one artifact's lifecycle entry from the calls that targeted it and the todos naming it.
-     *
-     * @param list<array{kind: string, value: string}> $identities
-     * @param list<Event>                              $calls
-     *
-     * @return array<string, mixed>
-     */
-    private function workStateEntry(array $identities, array $calls): array
-    {
-        $attempts = [];
-        $materialization = null;
-        $verification = null;
-        foreach ($calls as $call) {
-            $payload = $call->payload;
-            $operation = \is_string($payload['tool'] ?? null) ? $payload['tool'] : '?';
-            $decoded = $this->decodeResult($payload['result'] ?? '');
-            $succeeded = $this->callSucceeded($payload, $decoded);
-            $mutating = ($payload['mutating'] ?? false) === true;
-            // A call that only ASKED did not do: counting it as materialisation would repeat the
-            // very double-count `awaitingConfirmation` was recorded to prevent.
-            $onlyAsked = ($payload['awaitingConfirmation'] ?? null) === true;
-            $attempts[] = [
-                'seq' => $call->seq,
-                'operation' => $operation,
-                'succeeded' => $succeeded,
-                'mutating' => $mutating,
-                'awaitingConfirmation' => \is_bool($payload['awaitingConfirmation'] ?? null)
-                    ? $payload['awaitingConfirmation']
-                    : null,
-            ];
-            if ($mutating && $succeeded && ! $onlyAsked) {
-                $materialization = ['seq' => $call->seq, 'operation' => $operation];
-            }
-            $declaration = $this->verificationDeclaration($call, $decoded);
-            if ($declaration !== null) {
-                $verification = ['seq' => $call->seq, 'operation' => $operation, 'verified' => $declaration['verified']];
-            }
-        }
-
-        // A mutating call AFTER the verification supersedes it — even a failed one, because a
-        // failed mutation is not proof nothing changed (the measured wound: `make` created the
-        // file AND returned ok:false). The stream cannot prove the verdict survived the touch,
-        // so the projection fails closed instead of presenting a stale verdict as current.
-        $supersededBy = null;
-        if ($verification !== null && $verification['verified'] === true) {
-            foreach ($calls as $call) {
-                $payload = $call->payload;
-                if ($call->seq <= $verification['seq']
-                    || ($payload['mutating'] ?? false) !== true
-                    || ($payload['awaitingConfirmation'] ?? null) === true
-                ) {
-                    continue;
-                }
-                $supersededBy = [
-                    'seq' => $call->seq,
+            $succeeded = ArtifactIdentity::callSucceeded($payload, $decoded);
+            if (($succeeded && $receipt->invalidates) || !$succeeded) {
+                return [
+                    'seq' => $event->seq,
                     'operation' => \is_string($payload['tool'] ?? null) ? $payload['tool'] : '?',
                 ];
             }
         }
 
-        $planned = null;
-        $todos = [];
-        foreach ($this->events as $event) {
-            if ($event->type !== SessionEvent::TodoChanged->value) {
-                continue;
-            }
-            $todoId = \is_string($event->payload['id'] ?? null) ? $event->payload['id'] : '';
-            $text = \is_string($event->payload['text'] ?? null) ? $event->payload['text'] : '';
-            if ($todoId === '' || ! $this->textNamesAny($text, $identities)) {
-                continue;
-            }
-            if ($planned === null) {
-                $planned = ['todo' => $todoId, 'seq' => $event->seq];
-            }
-            if (! \in_array($todoId, $todos, true)) {
-                $todos[] = $todoId;
-            }
-        }
-
-        if ($supersededBy !== null) {
-            $state = 'superseded';
-        } elseif ($verification !== null && $verification['verified'] === true) {
-            $state = 'verified';
-        } elseif ($materialization !== null) {
-            $state = 'materialized';
-        } elseif ($attempts !== []) {
-            $state = 'attempted';
-        } else {
-            $state = 'planned';
-        }
-
-        return [
-            'artifact' => $identities[0],
-            'identities' => $identities,
-            'state' => $state,
-            'planned' => $planned,
-            'todos' => $todos,
-            'attempts' => $attempts,
-            'materialization' => $materialization,
-            'verification' => $verification,
-            'supersededBy' => $supersededBy,
-        ];
+        return null;
     }
 
     /**
-     * Whether two identity sets speak about the same artifact, by the rules a named query uses.
-     *
-     * @param list<array{kind: string, value: string}> $a
-     * @param list<array{kind: string, value: string}> $b
-     */
-    private function identitiesOverlap(array $a, array $b): bool
-    {
-        foreach ($a as $mine) {
-            foreach ($b as $theirs) {
-                if ($this->valuesNameSameArtifact($mine['value'], $theirs['value'])) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Whether a todo's free text names any of an artifact's identities.
-     *
-     * Containment for a qualified spelling, whole-word match for the bare leaf: prose mentions a
-     * class the way people write it, and a leaf glued inside a longer identifier is not a mention.
-     *
-     * @param list<array{kind: string, value: string}> $identities
-     */
-    private function textNamesAny(string $text, array $identities): bool
-    {
-        if (trim($text) === '') {
-            return false;
-        }
-        foreach ($identities as $identity) {
-            $value = $identity['value'];
-            if ($value !== '' && str_contains($text, $value)) {
-                return true;
-            }
-            $leaf = $this->artifactLeaf($value);
-            if ($leaf !== ''
-                && preg_match('/(?<![A-Za-z0-9_])' . preg_quote($leaf, '/') . '(?![A-Za-z0-9_])/u', $text) === 1
-            ) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Distinguish the recorded result from a new invocation. Only an explicitly recorded read may
-     * carry a refetch hint, and even that produces a new value rather than the historical result.
-     * Mutations and unknown effects point back to the enclosing call's session/sequence without
-     * suggesting its producer as a reader. Existing result counts still disclose partial storage.
-     * Neither hint evaluates today's tool offer or the caller's authority.
-     *
      * @param array<string, mixed> $payload
      *
      * @return array<string, array<string, mixed>>
@@ -727,7 +367,6 @@ final readonly class SessionFacts
         ]];
     }
 
-    /** The canonical JSON of a value — object keys sorted recursively — so equal arguments digest equal. */
     private function canonicalJson(mixed $value): string
     {
         $encoded = json_encode($this->sortedKeys($value), \JSON_UNESCAPED_UNICODE | \JSON_UNESCAPED_SLASHES);
@@ -735,17 +374,16 @@ final readonly class SessionFacts
         return \is_string($encoded) ? $encoded : '';
     }
 
-    /** The same value with every associative level sorted by key; lists keep their order. */
     private function sortedKeys(mixed $value): mixed
     {
-        if (! \is_array($value)) {
+        if (!\is_array($value)) {
             return $value;
         }
         $sorted = [];
         foreach ($value as $key => $item) {
             $sorted[$key] = $this->sortedKeys($item);
         }
-        if (! array_is_list($sorted)) {
+        if (!array_is_list($sorted)) {
             ksort($sorted);
         }
 
@@ -755,20 +393,18 @@ final readonly class SessionFacts
     /** @return array<string, mixed> */
     private function operationalCall(Event $event, int $asOfSeq, bool $coveredByCompaction): array
     {
-        $decoded = $this->decodeResult($event->payload['result'] ?? '');
+        $decoded = ArtifactIdentity::decodeResult($event->payload['result'] ?? '');
         $call = $this->callFields($event, $decoded, summary: true);
-        $artifacts = array_values(array_unique($this->artifactIdentities($event), \SORT_REGULAR));
+        $artifacts = array_values(array_unique(ArtifactIdentity::identities($event), \SORT_REGULAR));
         $call += [
             'artifacts' => $artifacts,
             'verification' => $this->verificationDetails($event, $decoded),
-            'stillCurrent' => $artifacts === [] ? null : ! $this->hasLaterCallForAny($event, $artifacts),
+            'stillCurrent' => $artifacts === [] ? null : !$this->hasLaterCallForAny($event, $artifacts),
             'currentScope' => $artifacts === [] ? 'unknown' : 'latest_recorded_call',
             'currentAsOfSeq' => $asOfSeq,
             'coveredByCompaction' => $coveredByCompaction,
             'source' => ['event' => SessionEvent::ToolCalled->value, 'seq' => $event->seq],
         ];
-        // Keep the bounded projection and its recovery distinction together. A historical write
-        // must not become a suggested read merely because its stored result was summarized.
         if ($call['resultTruncated'] === true) {
             $call += $this->resultRecovery($event->payload);
         }
@@ -809,8 +445,6 @@ final readonly class SessionFacts
     }
 
     /**
-     * Answered decisions paired by the canonical reducer's open-question fold and marked against the cut.
-     *
      * @return list<array<string, mixed>>
      */
     private function decisionsThrough(int $throughSeq): array
@@ -870,24 +504,24 @@ final readonly class SessionFacts
         return $decisions;
     }
 
-    /** @return \Generator<int, Event> matching tool calls, newest first, without copying the stream */
+    /** @return \Generator<int, Event> */
     private function recentCalls(?string $artifact = null, ?string $operation = null): \Generator
     {
         for ($i = \count($this->events) - 1; $i >= 0; --$i) {
             $event = $this->events[$i];
             if ($event->type === SessionEvent::ToolCalled->value
                 && ($operation === null || ($event->payload['tool'] ?? null) === $operation)
-                && ($artifact === null || $this->matchesArtifact($event, $artifact))
+                && ($artifact === null || ArtifactIdentity::matches($event, $artifact))
             ) {
                 yield $event;
             }
         }
     }
 
-    /** @return array<string, mixed>|null the declared verdict and its bounded detail, or null without a verdict */
+    /** @return array<string, mixed>|null */
     private function verificationDetails(Event $event, mixed $decoded): ?array
     {
-        $declaration = $this->verificationDeclaration($event, $decoded);
+        $declaration = ArtifactIdentity::verificationDeclaration($event, $decoded);
         if ($declaration === null) {
             return null;
         }
@@ -901,7 +535,7 @@ final readonly class SessionFacts
         ];
     }
 
-    /** @return array<string, mixed> common call fields in the order used by summaries and narrow answers */
+    /** @return array<string, mixed> */
     private function callFields(Event $event, mixed $decoded, bool $summary): array
     {
         $payload = $event->payload;
@@ -909,8 +543,8 @@ final readonly class SessionFacts
         return [
             'seq' => $event->seq,
             'operation' => \is_string($payload['tool'] ?? null) ? $payload['tool'] : '?',
-            'target' => $this->targetArguments($payload['arguments'] ?? null),
-            'succeeded' => $this->callSucceeded($payload, $decoded),
+            'target' => ArtifactIdentity::targetArguments($payload['arguments'] ?? null),
+            'succeeded' => ArtifactIdentity::callSucceeded($payload, $decoded),
             'mutating' => ($payload['mutating'] ?? false) === true,
             'awaitingConfirmation' => \is_bool($payload['awaitingConfirmation'] ?? null)
                 ? $payload['awaitingConfirmation']
@@ -922,14 +556,12 @@ final readonly class SessionFacts
     private function callAnswer(Event $event, ?string $artifact): array
     {
         $payload = $event->payload;
-        $decoded = $this->decodeResult($payload['result'] ?? '');
+        $decoded = ArtifactIdentity::decodeResult($payload['result'] ?? '');
         $answer = [
             'ok' => true,
             'session' => $this->session,
             'call' => $this->callFields($event, $decoded, summary: false),
         ];
-        // Narrow queries retain the same distinction as the compaction block, including when
-        // the stream itself retained only part of the result.
         if ($answer['call']['resultTruncated'] === true) {
             $answer['call'] += $this->resultRecovery($payload);
             $answer['resultRecovery'] = self::RESULT_RECOVERY_POLICY;
@@ -941,22 +573,7 @@ final readonly class SessionFacts
         return $answer;
     }
 
-    /** @param array<string, mixed> $payload */
-    private function callSucceeded(array $payload, mixed $decoded): bool
-    {
-        $succeeded = ($payload['ok'] ?? true) === true;
-        if (\is_array($decoded) && \is_bool($decoded['ok'] ?? null)) {
-            $succeeded = $succeeded && $decoded['ok'];
-        }
-
-        return $succeeded;
-    }
-
     /**
-     * Whether a later call names any artifact identity carried by this call.
-     *
-     * This establishes only the latest recorded CALL. It does not infer that either call executed.
-     *
      * @param list<array{kind: string, value: string}> $artifacts
      */
     private function hasLaterCallForAny(Event $call, array $artifacts): bool
@@ -966,7 +583,7 @@ final readonly class SessionFacts
                 continue;
             }
             foreach ($artifacts as $artifact) {
-                if ($this->matchesArtifact($event, $artifact['value'])) {
+                if (ArtifactIdentity::matches($event, $artifact['value'])) {
                     return true;
                 }
             }
@@ -975,139 +592,7 @@ final readonly class SessionFacts
         return false;
     }
 
-    /**
-     * @return array<string, string>
-     */
-    private function targetArguments(mixed $arguments): array
-    {
-        if (! \is_array($arguments)) {
-            return [];
-        }
-
-        $target = [];
-        foreach (self::TARGET_ARGUMENTS as $key) {
-            if (\is_string($arguments[$key] ?? null) && trim($arguments[$key]) !== '') {
-                $target[$key] = $arguments[$key];
-            }
-        }
-
-        return $target;
-    }
-
-    private function matchesArtifact(Event $event, string $artifact): bool
-    {
-        foreach ($this->artifactIdentities($event) as $identity) {
-            if ($this->valuesNameSameArtifact($identity['value'], $artifact)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /** Whether one identity value and one queried spelling name the same artifact. */
-    private function valuesNameSameArtifact(string $candidate, string $artifact): bool
-    {
-        if ($this->isQualified($artifact)) {
-            return $this->isQualified($candidate) && $this->sameQualifiedArtifact($candidate, $artifact);
-        }
-
-        return $this->normaliseArtifact($candidate) === $this->normaliseArtifact($artifact)
-            || $this->artifactLeaf($candidate) === $this->artifactLeaf($artifact);
-    }
-
-    /**
-     * Identities from documented devtools target/result positions — never arbitrary nested metadata.
-     *
-     * @return list<array{kind: string, value: string}>
-     */
-    private function artifactIdentities(Event $event): array
-    {
-        $tool = \is_string($event->payload['tool'] ?? null) ? $event->payload['tool'] : '';
-        $arguments = \is_array($event->payload['arguments'] ?? null) ? $event->payload['arguments'] : [];
-        $result = $this->decodeResult($event->payload['result'] ?? '');
-        $identities = [];
-
-        [$argument, $fields] = match ($tool) {
-            'implement', 'edit' => ['class', ['class' => 'class', 'file' => 'path']],
-            'validate' => ['target', ['target' => 'target', 'manifest' => 'path']],
-            'make' => ['name', []],
-            'artifact_contract', 'artifact:contract', 'artifact.contract' => [
-                'name', ['class' => 'class', 'name' => 'name', 'file' => 'path', 'path' => 'path'],
-            ],
-            default => [null, []],
-        };
-        if ($argument !== null) {
-            $this->addIdentity($identities, $argument, $arguments[$argument] ?? null);
-        }
-        if (\is_array($result)) {
-            foreach ($fields as $field => $kind) {
-                $this->addIdentity($identities, $kind, $result[$field] ?? null);
-            }
-            if ($tool === 'make' && \is_array($result['files'] ?? null)) {
-                foreach ($result['files'] as $file) {
-                    if (\is_array($file)) {
-                        $this->addIdentity($identities, 'path', $file['path'] ?? null);
-                    }
-                }
-            }
-        }
-
-        return $identities;
-    }
-
-    /**
-     * @param list<array{kind: string, value: string}> $identities
-     */
-    private function addIdentity(array &$identities, string $kind, mixed $value): void
-    {
-        if (\is_string($value) && trim($value) !== '') {
-            $identities[] = ['kind' => $kind, 'value' => $value];
-        }
-    }
-
-    private function sameQualifiedArtifact(string $candidate, string $artifact): bool
-    {
-        $candidate = $this->normaliseArtifact($candidate);
-        $artifact = $this->normaliseArtifact($artifact);
-
-        return $candidate === $artifact
-            || str_ends_with($candidate, '/' . $artifact)
-            || str_ends_with($artifact, '/' . $candidate);
-    }
-
-    private function isQualified(string $artifact): bool
-    {
-        return str_contains($artifact, '/') || str_contains($artifact, '\\');
-    }
-
-    private function artifactLeaf(string $artifact): string
-    {
-        $parts = explode('/', $this->normaliseArtifact($artifact));
-        $leaf = $parts[array_key_last($parts)] ?? '';
-
-        return str_ends_with($leaf, '.php') ? substr($leaf, 0, -4) : $leaf;
-    }
-
-    private function normaliseArtifact(string $artifact): string
-    {
-        return trim(str_replace('\\', '/', trim($artifact)), '/');
-    }
-
-    private function decodeResult(mixed $result): mixed
-    {
-        if (! \is_string($result)) {
-            return $result;
-        }
-
-        $decoded = json_decode($result, true);
-
-        return json_last_error() === \JSON_ERROR_NONE ? $decoded : $result;
-    }
-
-    /**
-     * @return array<string, mixed> result fields with the original distinction between unknown and known truncation
-     */
+    /** @return array<string, mixed> */
     private function resultProjection(Event $event, mixed $decoded, bool $summary): array
     {
         [$valueKey, $returnedKey, $limit] = $summary
@@ -1151,53 +636,6 @@ final readonly class SessionFacts
         }
 
         return ['value' => mb_substr($raw, 0, $limit), 'chars' => $chars, 'truncated' => true];
-    }
-
-    /**
-     * Read only result schemas declared by the devtools operation that produced them.
-     *
-     * @return array{verified: bool, detail: mixed}|null
-     */
-    private function verificationDeclaration(Event $event, mixed $result): ?array
-    {
-        if (! \is_array($result)) {
-            return null;
-        }
-
-        $tool = \is_string($event->payload['tool'] ?? null) ? $event->payload['tool'] : '';
-        $callOk = ($event->payload['ok'] ?? true) === true;
-
-        if ($tool === 'implement' || $tool === 'edit') {
-            if (($result['ok'] ?? null) !== true || ! \is_string($result['verified'] ?? null) || trim($result['verified']) === '') {
-                return null;
-            }
-
-            return ['verified' => $callOk, 'detail' => $result['verified']];
-        }
-
-        if ($tool === 'make') {
-            if (! \is_bool($result['ok'] ?? null)
-                || ! \is_array($result['verify'] ?? null)
-                || ! \is_bool($result['verify']['ok'] ?? null)
-            ) {
-                return null;
-            }
-
-            return [
-                'verified' => $callOk && $result['ok'] && $result['verify']['ok'],
-                'detail' => $result['verify'],
-            ];
-        }
-
-        if ($tool === 'validate') {
-            if (! \is_bool($result['ok'] ?? null) || ! \is_array($result['checks'] ?? null)) {
-                return null;
-            }
-
-            return ['verified' => $callOk && $result['ok'], 'detail' => $result['checks']];
-        }
-
-        return null;
     }
 
     /** @return array{ok: false, session: string, error: string} */

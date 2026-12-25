@@ -207,7 +207,10 @@ final class SessionObservation
             'omitted' => self::respuesta(
                 'omitted',
                 true,
-                static fn (): array => self::loRetenido($retiros, (array) ($ultima['tools'] ?? [])),
+                static fn (): array => self::loRetenido(
+                    $retiros,
+                    array_values(array_filter((array) ($ultima['tools'] ?? []), 'is_string')),
+                ),
                 '',
             ),
             // ── LAS CUATRO DE SALIDA SIEMPRE ESTAN CONTESTADAS, Y UNA LISTA VACIA ES LA RESPUESTA ──
