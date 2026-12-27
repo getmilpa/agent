@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.4](https://github.com/getmilpa/agent/compare/v0.55.3...v0.55.4) (2026-12-27)
+
+
+### Code Refactoring
+
+* **complexity:** split methods above 50 complexity and enforce ratchet ([#163](https://github.com/getmilpa/agent/issues/163)) ([7a85dc8](https://github.com/getmilpa/agent/commit/7a85dc8277e84905975df23ba2d876874e956790))
+
 ## [0.55.1](https://github.com/getmilpa/agent/compare/v0.55.0...v0.55.1) (2026-12-20)
 
 
