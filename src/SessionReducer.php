@@ -73,7 +73,7 @@ final readonly class SessionReducer
         $compactadoHasta = 0;
         $pregunta = null;
         $secuenciaPausada = null;
-        /** @var list<array{question: string, answer: string}> $decisiones */
+        /** @var list<array{question: string, answer: string, by?: Principal|null, executor?: string|null, reason?: string|null, why?: string|null, expired?: string}> $decisiones */
         $decisiones = [];
         $terminada = null;
         /** @var array<string, mixed>|null $ownership */
@@ -94,263 +94,57 @@ final readonly class SessionReducer
             $p = $evento->payload;
 
             match ($tipo) {
-                SessionEvent::Started => [
-                    $goal = \is_string($p['goal'] ?? null) ? $p['goal'] : '',
-                    $mode = AutonomyMode::tryFrom(\is_string($p['mode'] ?? null) ? $p['mode'] : '') ?? AutonomyMode::Ask,
-                    // Who opened it, read from the record — never from the environment (evidence/0209).
-                    $startedBy = \is_array($p['by'] ?? null) ? Principal::fromArray($p['by']) : null,
-                    // La filiación viaja en el evento de apertura y en ningún otro: de quién
-                    // desciende una sesión no cambia, y un evento que pudiera cambiarlo volvería
-                    // reescribible el árbol de permisos.
-                    $parentId = \is_string($p['parentId'] ?? null) && $p['parentId'] !== '' ? $p['parentId'] : null,
-                ],
-                SessionEvent::Turn => $turnos[] = [
-                    'role' => \is_string($p['role'] ?? null) ? $p['role'] : 'user',
-                    'content' => \is_string($p['content'] ?? null) ? $p['content'] : '',
-                    'seq' => $evento->seq,
-                ],
+                SessionEvent::Started => [$goal, $mode, $startedBy, $parentId] = self::startedState($p),
+                SessionEvent::Turn => $turnos[] = self::turnEntry($p, $evento->seq),
                 // A MESSAGE ENTERS THE CONVERSATION AS `user`, with the sender inside the text.
-                //
-                // As `user` because to the recipient it is somebody outside telling it something —
-                // the same category as its brief. And the sender travels INSIDE the content rather
-                // than in a separate field because the model reads content: a `from` that only
-                // existed on the event would be auditable and invisible to whoever has to act.
-                //
-                // It carries `■`, the visual language's system marker, so anyone looking at the
-                // screen tells a message from the tree apart from something the model wrote. The
-                // model cannot fabricate it: this reduction places it from where the event came.
-                SessionEvent::MessageSent => $turnos[] = [
-                    'role' => 'user',
-                    'content' => sprintf(
-                        '■ mensaje de «%s»: %s',
-                        \is_string($p['from'] ?? null) ? $p['from'] : '(desconocido)',
-                        \is_string($p['content'] ?? null) ? $p['content'] : '',
-                    ),
-                    'seq' => $evento->seq,
-                ],
-                // Una llamada a herramienta es parte de la conversación que el modelo tiene que ver:
-                // sin ella, retomar una sesión sería retomarla sin saber qué ya se intentó, y el
-                // agente repetiría el trabajo que su yo anterior ya hizo.
-                SessionEvent::ToolCalled => [
-                    // AN OBLIGATION THAT WAS MET STOPS BEING ONE.
-                    //
-                    // Without this the prerequisite re-arms on every turn, and a resumed session
-                    // re-plans each time: measured on a real run, six identical cards for one task
-                    // and twenty pending for six. «Plan before starting» meant once, not once per
-                    // turn — and a board painted on the second reading is noisy where the empty one
-                    // was mute. Neither is a source.
-                    $primero = PrerequisiteCompletion::of($p)
-                        ? $this->sinCumplir($primero, \is_string($p['tool'] ?? null) ? $p['tool'] : '')
-                        : $primero,
-                    // CUÁNTAS HERRAMIENTAS CORRIERON YA. Es lo que permite que el sistema sepa, sin
-                    // preguntarle al agente, si una tarjeta nació antes o después del trabajo.
-                    ++$herramientas,
-                    ($p['mutating'] ?? false) === true ? ++$mutaciones : null,
-                    $turnos[] = [
-                    'role' => 'tool',
-                    'content' => (\is_string($p['tool'] ?? null) ? $p['tool'] : '?')
-                        . ' → ' . (\is_string($p['result'] ?? null) ? $p['result'] : ''),
-                        'seq' => $evento->seq,
-                        // LAS PARTES, ADEMÁS DE LA CADENA. `content` sigue igual para quien ya lo
-                        // leía; esto existe para que {@see Session::window()} pueda aplicarle el
-                        // tope AL RESULTADO y no a la línea entera, y le rinda al modelo el mismo
-                        // presupuesto de siempre en vez de uno nuevo que incluya el nombre.
-                        //
-                        // Partir `content` por su flecha para recuperarlas sería releer lo que uno
-                        // mismo compuso, y un nombre de herramienta con una flecha adentro rompería
-                        // esa lectura el día que exista.
-                        'tool' => \is_string($p['tool'] ?? null) ? $p['tool'] : '?',
-                        'result' => \is_string($p['result'] ?? null) ? $p['result'] : '',
-                    ],
-                ],
-                SessionEvent::Compacted => [
-                    $resumen = \is_string($p['summary'] ?? null) ? $p['summary'] : $resumen,
-                    $compactadoHasta = \is_int($p['through'] ?? null) ? $p['through'] : $compactadoHasta,
-                ],
-                SessionEvent::PlanSet => [
-                    // The bookkeeping tools do not travel through `session.tool_called`: they have
-                    // events of their own, so the obligation has to be discharged from here too.
-                    $primero = $this->sinCumplir($primero, 'plan'),
-                    $plan = \is_string($p['plan'] ?? null) ? $p['plan'] : $plan,
-                    // Sin `version` en el payload —eventos anteriores a que esto existiera— el linaje
-                    // se cuenta desde uno. Reproducir una sesión vieja no le inventa versiones que
-                    // nadie escribió; le da la mínima consistente con lo que sí quedó.
-                    $planVersion = \is_int($p['version'] ?? null) ? $p['version'] : max(1, $planVersion),
-                ],
-                // EL ORIGEN SOBREVIVE AL MOVIMIENTO. El evento sólo lo lleva al NACER —un movimiento
-                // no tiene origen, tiene un `from`— así que reconstruir la tarjeta desde el evento
-                // nuevo la dejaría sin él. Conservarlo es trabajo del fold, no del hecho: el stream
-                // dice qué pasó y el fold dice cómo quedó.
-                SessionEvent::TodoChanged => [
-                    $primero = $this->sinCumplir($primero, 'todo'),
-                    $todos[\is_string($p['id'] ?? null) ? $p['id'] : ''] = $this->conOrigen(
-                        Todo::fromArray($p),
-                        $todos[\is_string($p['id'] ?? null) ? $p['id'] : ''] ?? null,
-                    ),
-                ],
-                // EVIDENCE ACCUMULATES, it is never overwritten: a todo may be closed by more than
-                // one piece, and the record of what once closed it stays even after the todo moves.
-                // The fold keeps the whole ledger so {@see Session::evidenceFor()} can answer, for any
-                // todo, exactly what was cited to close it — read from the stream, never re-derived.
+                SessionEvent::MessageSent => $turnos[] = self::messageTurnEntry($p, $evento->seq),
+                // Una llamada a herramienta es parte de la conversación que el modelo tiene que ver.
+                SessionEvent::ToolCalled => $primero = $this->applyToolCalled($primero, $herramientas, $mutaciones, $turnos, $p, $evento->seq),
+                SessionEvent::Compacted => [$resumen, $compactadoHasta] = self::compactedState($p, $resumen, $compactadoHasta),
+                SessionEvent::PlanSet => [$primero, $plan, $planVersion] = $this->applyPlanSet($primero, $plan, $planVersion, $p),
+                // EL ORIGEN SOBREVIVE AL MOVIMIENTO: conservarlo es trabajo del fold, no del hecho.
+                SessionEvent::TodoChanged => $primero = $this->applyTodoChanged($primero, $todos, $p),
+                // EVIDENCE ACCUMULATES, it is never overwritten.
                 SessionEvent::EvidenceRecorded => $evidencias[] = Evidence::fromArray($p),
                 SessionEvent::QuestionAsked => $pregunta = PendingQuestion::fromArray($p),
-                // Contestar cierra la pregunta ABIERTA, y la respuesta entra como turno: es contexto
-                // que el modelo necesita en el siguiente paso, no metadato.
-                SessionEvent::QuestionAnswered => [
-                    // El PAR se guarda aquí y no se deriva después: cuando llega la respuesta, la
-                    // pregunta abierta todavía se conoce. Más adelante ya no — el reductor la cierra,
-                    // y desde los turnos sueltos una respuesta es indistinguible de un mensaje
-                    // cualquiera del humano.
-                    $decisiones[] = [
-                        'question' => $pregunta instanceof PendingQuestion ? $pregunta->question : '',
-                        'answer' => \is_string($p['answer'] ?? null) ? $p['answer'] : '',
-                        // QUIÉN, y si se pudo verificar. `null` es «nadie lo dijo», que es lo que
-                        // devuelven las sesiones anteriores a que esto existiera — y leerlas no
-                        // inventa un principal para ellas.
-                        'by' => \is_array($p['by'] ?? null) ? Principal::fromArray($p['by']) : null,
-                        // El proceso que la materializó, al lado y nunca en lugar del actor.
-                        'executor' => \is_string($p['executor'] ?? null) ? $p['executor'] : null,
-                        // POR QUÉ SE PREGUNTÓ y QUÉ SE ESTABA AUTORIZANDO, heredados de la pregunta.
-                        //
-                        // Sin esto, una decisión es un par pregunta-respuesta en prosa y nadie puede
-                        // consumirla sin parsear texto. Con esto, el contrato de intención (ADR-0044)
-                        // puede leer «esta operación, con estos argumentos, ya fue confirmada por el
-                        // humano» — que es lo que cierra el ciclo Pregunta → Nueva intención: una
-                        // confirmación que no destraba la re-propuesta sería teatro con acta.
-                        'reason' => $pregunta instanceof PendingQuestion ? $pregunta->reason : null,
-                        'why' => $pregunta instanceof PendingQuestion ? $pregunta->why : null,
-                    ],
-                    $turnos[] = [
-                        'role' => 'user',
-                        'content' => self::answerWithItsObject(
-                            \is_string($p['answer'] ?? null) ? $p['answer'] : '',
-                            $pregunta instanceof PendingQuestion ? $pregunta : null,
-                        ),
-                        'seq' => $evento->seq,
-                    ],
-                    $pregunta = null,
-                ],
-                // Cerrar la ventana cierra la pregunta y DEJA CONSTANCIA, igual que contestar. La diferencia
-                // con una respuesta es que aquí nadie decidió: por eso entra en `decisiones` con la
-                // respuesta vacía y su motivo, y no como un turno del humano — un turno inventado
-                // sería poner en boca de alguien un silencio.
-                SessionEvent::AnswerWindowClosed => [
-                    $decisiones[] = [
-                        'question' => $pregunta instanceof PendingQuestion ? $pregunta->question : '',
-                        'answer' => '',
-                        'expired' => \is_string($p['at'] ?? null) ? $p['at'] : '',
-                    ],
-                    $pregunta = null,
-                ],
-                // A REMOVED OPTION DOES NOT COME BACK in this session. It is a fact, not a
-                // preference: it was appended because someone with authority refused that call, and
-                // restoring it without another fact saying so would be a table that shifts on its own.
-                SessionEvent::OptionRemoved => $retiradas = \in_array($o = (\is_string($p['option'] ?? null) ? $p['option'] : ''), $retiradas, true) || $o === ''
-                    ? $retiradas
-                    : [...$retiradas, $o],
-                // REPLACED, never accumulated: the standing obligation is the last one somebody
-                // with authority declared. Accumulating would leave a session where each `--first`
-                // narrows the door further and nobody can widen it again — a table that drifts on
-                // its own, in the other direction.
-                SessionEvent::PrerequisiteSet => [
-                    $primero = array_values(array_filter(
-                        \is_array($p['tools'] ?? null) ? $p['tools'] : [],
-                        static fn ($t): bool => \is_string($t) && trim($t) !== '',
-                    )),
-                    // DECLARED OR LIFTED, last one wins — same rule as the list itself. An empty
-                    // set is the same authority UNSETTING the discipline, and it must reach the
-                    // flag the renewal reads: a lift that only emptied the list would be re-armed
-                    // with `todo` on the very next turn — the caller unset it and the session put
-                    // it back. Meeting the obligation is different: that empties the list through
-                    // its own events and never writes this one, so «being met does not erase having
-                    // been obliged» stays true.
-                    $huboObligacion = $primero !== [],
-                ],
-                // THE ASSERTION FOLDS AS DATA, AND THE LAST ONE WINS. No verification happens
-                // here — a pure reducer cannot call gpg, and must not pretend to: the grade is
-                // produced by re-verifying the signature at consumption, in the app runtime
-                // (greenhouse decisions/0056, evidence/0254). Earlier assertions stay in the
-                // stream; what this projection answers is who signed this session most recently.
+                // Contestar cierra la pregunta ABIERTA, y la respuesta entra como turno.
+                SessionEvent::QuestionAnswered => $pregunta = self::applyQuestionAnswered($decisiones, $turnos, $pregunta, $p, $evento->seq),
+                // Cerrar la ventana cierra la pregunta y DEJA CONSTANCIA sin inventar un turno humano.
+                SessionEvent::AnswerWindowClosed => $pregunta = self::applyAnswerWindowClosed($decisiones, $pregunta, $p),
+                // A REMOVED OPTION DOES NOT COME BACK in this session.
+                SessionEvent::OptionRemoved => $retiradas = self::withRemovedOption($retiradas, $p),
+                // REPLACED, never accumulated: the standing obligation is the last one declared.
+                SessionEvent::PrerequisiteSet => [$primero, $huboObligacion] = self::prerequisiteState($p),
+                // THE ASSERTION FOLDS AS DATA, AND THE LAST ONE WINS (greenhouse decisions/0056, evidence/0254).
                 SessionEvent::OwnershipAsserted => $ownership = $this->assertionFrom($p, $ownership),
-                // THE RECEIPT FOLDS AS DATA TOO, and the last one wins: a new signature opens the
-                // sequence again. Released, it is gone — the next call signs (decisions/0500).
+                // THE RECEIPT FOLDS AS DATA TOO, and the last one wins (decisions/0500).
                 SessionEvent::SequenceAuthorized => $autorizacion = $this->authorizationFrom($p, $evento->seq, $autorizacion),
                 SessionEvent::AuthorizationReleased => $autorizacion = null,
-                // A citation is the audit line of a leg, not a change of state: the receipt stands.
-                SessionEvent::AuthorizationCited => null,
                 SessionEvent::PermissionGranted => [$permisos, $sobres] = [$this->conPermiso($permisos, $p), $this->conSobre($sobres, $p)],
                 SessionEvent::PermissionRevoked => [$permisos, $sobres] = [$this->sinPermiso($permisos, $p), $this->sinSobre($sobres, $p)],
-                SessionEvent::ModeChanged => $mode = AutonomyMode::tryFrom(
-                    \is_string($p['mode'] ?? null) ? $p['mode'] : '',
-                ) ?? $mode,
-                SessionEvent::GoalChanged => $goal = \is_string($p['goal'] ?? null) ? $p['goal'] : $goal,
-                // LOS DOS HECHOS DE FRONTERA NO CAMBIAN EL FOLD, y decirlo aquí es la decisión que el
-                // `match` exhaustivo obliga a tomar en vez de dejar pasar:
-                //
-                // · `EndedWithOpenWork` describe lo que se observó AL CERRAR, y el estado que
-                //   agregaría —qué quedó abierto— ya se deriva de los propios pendientes. Duplicarlo
-                //   sería tener dos respuestas para «qué falta», y el día que difieran gana la
-                //   equivocada.
-                // · `TodosTransferred` vive en la sesión ORIGEN y habla de otra: las tarjetas que se
-                //   fueron llegan a la destino como sus propios `todo_changed`, en su stream. Aplicarlo
-                //   aquí borraría de la origen lo que sí pasó ahí.
-                // · `ModelCalled` es la ENTRADA del agente, y el estado de la sesión es lo que pasó
-                //   con ella. Meterlo aquí como turno le agregaría a la conversación un renglón que
-                //   nunca viajó, y la siguiente llamada mandaría de vuelta al modelo el registro de
-                //   la anterior: observar el canal lo habría cambiado. La entrada se lee del stream,
-                //   que es donde vive, y no del estado reducido.
-                // EL HECHO DE UNA EJECUCIÓN NO CAMBIA EL ESTADO DE LA SESIÓN, y es una decisión.
-                //
-                // `Session` es lo que hace falta para SEGUIR: el objetivo, el plan, los pendientes, la
-                // pregunta abierta. Que una operación se haya materializado no mueve nada de eso — el
-                // resultado de la llamada ya viajó como turno y ya está en la ventana.
-                //
-                // Este evento existe para una pregunta POSTERIOR —quién autorizó y quién ejecutó— que
-                // se contesta leyendo el stream, no el estado. Resumirlo aquí sería la segunda verdad
-                // que este diseño evita, y una atribución resumida es la que envejece mal.
-                // EL `system` TAMPOCO CAMBIA EL ESTADO DE LA SESIÓN, y por la misma razón que
-                // `ModelCalled`: es la ENTRADA, y `Session` es lo que hace falta para SEGUIR. El
-                // prompt se rearma en cada llamada desde la configuración —medido en
-                // `evidence/0223`, donde una sesión lo cambió a media corrida y la siguiente llamada
-                // lo recogió— así que doblarlo aquí guardaría una foto vieja al lado de la fuente
-                // viva. Este evento existe para el que AUDITA: contesta qué recibió el agente
-                // entonces, no con qué sigue ahora.
-                SessionEvent::SystemSet,
-                SessionEvent::OperationExecuted,
-                SessionEvent::EndedWithOpenWork, SessionEvent::TodosTransferred, SessionEvent::ModelCalled,
-                // The cost of a call does not change the fold — it is a fact for replay and for
-                // return-aware observers, read straight from the stream, never re-derived here.
-                SessionEvent::ModelReturned,
-                // Reasoning does not change the fold either — it is deliberation, read from the stream by the
-                // developer surface and by reasoning-aware observers, never re-derived into session state.
-                SessionEvent::ModelReasoned => null,
-                // A COMPOSITION DOES NOT CHANGE THE FOLD, and it is a decision the exhaustive match
-                // forces (greenhouse decisions/0059). What a session needs to CONTINUE — its goal,
-                // plan, pending work — does not move because a rehearsal descended a ceiling. The
-                // receipt exists for the human who AUDITS, and is read from the stream, not the state.
-                SessionEvent::CeilingComposed => null,
-                // THE TRIAL FACTS DO NOT MOVE THE FOLD EITHER (greenhouse decisions/0069): a run in a
-                // disposable workspace, its promotion, its discard — all are evidence for the human
-                // who audits, read from the stream; none changes what the session IS.
-                SessionEvent::TrialRunRecorded,
-                SessionEvent::EffectObserved, SessionEvent::TrialPromoted, SessionEvent::TrialDiscarded => null,
-                // HOW A RUN ENDED DOES NOT MOVE THE FOLD (decisions/0466): an interrupted session is
-                // still runnable, a refused one still has its pending question. The fact is for whoever
-                // reads why the last run stopped, and for the judge — never a state of its own.
-                SessionEvent::RunTerminated => null,
-                // A RECORDED COMPENSATION CHANGES NO SESSION STATE, and that is the decision, not an
-                // omission. It is a recipe left behind for whoever wants to undo the call it cites —
-                // running it is a NEW call with its own ceremony (greenhouse evidence/0556), so a
-                // session that carried «an undo is pending» in its state would be saying something
-                // nobody promised.
-                SessionEvent::CompensationRecorded => null,
-                // A PAUSED SEQUENCE STOPS THE SESSION exactly like an open PendingQuestion does
-                // (H-PERSIST-1, greenhouse decisions/0076): the fact IS the cursor, held here until
-                // its matching resume clears it — never re-derived from OperationExecuted, which
-                // stays the record of what already happened.
+                SessionEvent::ModeChanged => $mode = self::modeFromPayload($p, $mode),
+                SessionEvent::GoalChanged => $goal = self::stringOr($p, 'goal', $goal),
+                // A PAUSED SEQUENCE STOPS THE SESSION (H-PERSIST-1, greenhouse decisions/0076).
                 SessionEvent::SequencePaused => $secuenciaPausada = PausedSequence::fromArray($p),
                 SessionEvent::SequenceResumed => $secuenciaPausada = null,
-                SessionEvent::Ended => $terminada = \is_string($p['because'] ?? null) ? $p['because'] : 'sin motivo',
+                SessionEvent::Ended => $terminada = self::stringOr($p, 'because', 'sin motivo'),
+                // Audit and boundary facts that intentionally do not change the session fold — listed
+                // explicitly so any new SessionEvent forces a deliberate decision here.
+                SessionEvent::AuthorizationCited,
+                SessionEvent::SystemSet,
+                SessionEvent::OperationExecuted,
+                SessionEvent::EndedWithOpenWork,
+                SessionEvent::TodosTransferred,
+                SessionEvent::ModelCalled,
+                SessionEvent::ModelReturned,
+                SessionEvent::ModelReasoned,
+                SessionEvent::CeilingComposed,
+                SessionEvent::TrialRunRecorded,
+                SessionEvent::EffectObserved,
+                SessionEvent::TrialPromoted,
+                SessionEvent::TrialDiscarded,
+                SessionEvent::RunTerminated,
+                SessionEvent::CompensationRecorded => null,
             };
         }
 
@@ -382,6 +176,235 @@ final readonly class SessionReducer
             sequenceAuthorization: $terminada === null ? $autorizacion : null,
             evidence: $evidencias,
         );
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     *
+     * @return array{0: string, 1: AutonomyMode, 2: ?Principal, 3: ?string}
+     */
+    private static function startedState(array $payload): array
+    {
+        $goal = self::stringOr($payload, 'goal', '');
+        $mode = self::modeFromPayload($payload, AutonomyMode::Ask);
+        // Who opened it, read from the record — never from the environment (evidence/0209).
+        $startedBy = \is_array($payload['by'] ?? null) ? Principal::fromArray($payload['by']) : null;
+        // La filiación viaja en el evento de apertura y en ningún otro.
+        $parentId = self::stringOr($payload, 'parentId', '');
+
+        return [$goal, $mode, $startedBy, $parentId !== '' ? $parentId : null];
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     *
+     * @return array{role: string, content: string, seq: int}
+     */
+    private static function turnEntry(array $payload, int $seq): array
+    {
+        return [
+            'role' => self::stringOr($payload, 'role', 'user'),
+            'content' => self::stringOr($payload, 'content', ''),
+            'seq' => $seq,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     *
+     * @return array{role: string, content: string, seq: int}
+     */
+    private static function messageTurnEntry(array $payload, int $seq): array
+    {
+        return [
+            'role' => 'user',
+            'content' => sprintf(
+                '■ mensaje de «%s»: %s',
+                self::stringOr($payload, 'from', '(desconocido)'),
+                self::stringOr($payload, 'content', ''),
+            ),
+            'seq' => $seq,
+        ];
+    }
+
+    /**
+     * @param list<string>                                         $primero
+     * @param list<array{role: string, content: string, seq: int}> $turnos
+     * @param array<string, mixed>                                 $payload
+     *
+     * @return list<string>
+     */
+    private function applyToolCalled(
+        array $primero,
+        int &$herramientas,
+        int &$mutaciones,
+        array &$turnos,
+        array $payload,
+        int $seq,
+    ): array {
+        // AN OBLIGATION THAT WAS MET STOPS BEING ONE.
+        $remaining = PrerequisiteCompletion::of($payload)
+            ? $this->sinCumplir($primero, self::stringOr($payload, 'tool', ''))
+            : $primero;
+
+        ++$herramientas;
+        if (($payload['mutating'] ?? false) === true) {
+            ++$mutaciones;
+        }
+
+        $tool = self::stringOr($payload, 'tool', '?');
+        $result = self::stringOr($payload, 'result', '');
+        $turnos[] = [
+            'role' => 'tool',
+            'content' => $tool . ' → ' . $result,
+            'seq' => $seq,
+            'tool' => $tool,
+            'result' => $result,
+        ];
+
+        return $remaining;
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     *
+     * @return array{0: ?string, 1: int}
+     */
+    private static function compactedState(array $payload, ?string $resumen, int $compactadoHasta): array
+    {
+        return [
+            \is_string($payload['summary'] ?? null) ? $payload['summary'] : $resumen,
+            \is_int($payload['through'] ?? null) ? $payload['through'] : $compactadoHasta,
+        ];
+    }
+
+    /**
+     * @param list<string>         $primero
+     * @param array<string, mixed> $payload
+     *
+     * @return array{0: list<string>, 1: ?string, 2: int}
+     */
+    private function applyPlanSet(array $primero, ?string $plan, int $planVersion, array $payload): array
+    {
+        // The bookkeeping tools do not travel through `session.tool_called`: they discharge obligations here too.
+        return [
+            $this->sinCumplir($primero, 'plan'),
+            \is_string($payload['plan'] ?? null) ? $payload['plan'] : $plan,
+            \is_int($payload['version'] ?? null) ? $payload['version'] : max(1, $planVersion),
+        ];
+    }
+
+    /**
+     * @param list<string>         $primero
+     * @param array<string, Todo>  $todos
+     * @param array<string, mixed> $payload
+     *
+     * @return list<string>
+     */
+    private function applyTodoChanged(array $primero, array &$todos, array $payload): array
+    {
+        $todoId = self::stringOr($payload, 'id', '');
+        $todos[$todoId] = $this->conOrigen(Todo::fromArray($payload), $todos[$todoId] ?? null);
+
+        return $this->sinCumplir($primero, 'todo');
+    }
+
+    /**
+     * @param list<array{question: string, answer: string, by?: Principal|null, executor?: string|null, reason?: string|null, why?: string|null, expired?: string}> $decisiones
+     * @param list<array{role: string, content: string, seq: int}>                                                                                                  $turnos
+     * @param array<string, mixed>                                                                                                                                  $payload
+     */
+    private static function applyQuestionAnswered(
+        array &$decisiones,
+        array &$turnos,
+        ?PendingQuestion $pregunta,
+        array $payload,
+        int $seq,
+    ): null {
+        $answer = self::stringOr($payload, 'answer', '');
+
+        // El PAR se guarda aquí y no se deriva después: cuando llega la respuesta, la pregunta abierta
+        // todavía se conoce, junto con su motivo y objeto para el contrato de intención (ADR-0044).
+        $decisiones[] = [
+            'question' => $pregunta !== null ? $pregunta->question : '',
+            'answer' => $answer,
+            'by' => \is_array($payload['by'] ?? null) ? Principal::fromArray($payload['by']) : null,
+            'executor' => \is_string($payload['executor'] ?? null) ? $payload['executor'] : null,
+            'reason' => $pregunta?->reason,
+            'why' => $pregunta?->why,
+        ];
+        $turnos[] = [
+            'role' => 'user',
+            'content' => self::answerWithItsObject($answer, $pregunta),
+            'seq' => $seq,
+        ];
+
+        return null;
+    }
+
+    /**
+     * @param list<array{question: string, answer: string, by?: Principal|null, executor?: string|null, reason?: string|null, why?: string|null, expired?: string}> $decisiones
+     * @param array<string, mixed>                                                                                                                                  $payload
+     */
+    private static function applyAnswerWindowClosed(
+        array &$decisiones,
+        ?PendingQuestion $pregunta,
+        array $payload,
+    ): null {
+        $decisiones[] = [
+            'question' => $pregunta !== null ? $pregunta->question : '',
+            'answer' => '',
+            'expired' => self::stringOr($payload, 'at', ''),
+        ];
+
+        return null;
+    }
+
+    /**
+     * @param list<string>         $retiradas
+     * @param array<string, mixed> $payload
+     *
+     * @return list<string>
+     */
+    private static function withRemovedOption(array $retiradas, array $payload): array
+    {
+        $option = self::stringOr($payload, 'option', '');
+        if ($option === '' || \in_array($option, $retiradas, true)) {
+            return $retiradas;
+        }
+
+        return [...$retiradas, $option];
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     *
+     * @return array{0: list<string>, 1: bool}
+     */
+    private static function prerequisiteState(array $payload): array
+    {
+        $primero = array_values(array_filter(
+            \is_array($payload['tools'] ?? null) ? $payload['tools'] : [],
+            static fn (mixed $t): bool => \is_string($t) && trim($t) !== '',
+        ));
+
+        return [$primero, $primero !== []];
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private static function modeFromPayload(array $payload, AutonomyMode $fallback): AutonomyMode
+    {
+        return AutonomyMode::tryFrom(self::stringOr($payload, 'mode', '')) ?? $fallback;
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private static function stringOr(array $payload, string $key, string $fallback): string
+    {
+        return \is_string($payload[$key] ?? null) ? $payload[$key] : $fallback;
     }
 
     /**

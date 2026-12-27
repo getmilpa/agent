@@ -109,10 +109,15 @@ final readonly class ProgressReceipt
         $closedTodos = 0;
         $newHouseDebt = 0;
         $unknown = false;
+        /** @var array<int, Event> $observations */
         $observations = [];
+        /** @var array<int, true> $usedObservations */
         $usedObservations = [];
+        /** @var array<string, true> $seenArtifacts */
         $seenArtifacts = [];
+        /** @var array<string, true> $seenEvidence */
         $seenEvidence = [];
+        /** @var array<string, true> $seenDiagnostics */
         $seenDiagnostics = [];
         $lastCallSeq = 0;
 
@@ -122,6 +127,7 @@ final readonly class ProgressReceipt
             }
             if ($event->type === SessionEvent::EffectObserved->value) {
                 $observations[$event->seq] = $event;
+
                 continue;
             }
             $inside = $event->seq > $fromSeq;
@@ -136,56 +142,21 @@ final readonly class ProgressReceipt
                     break;
 
                 case SessionEvent::ToolCalled->value:
-                    $previousCallSeq = $lastCallSeq;
-                    $lastCallSeq = $event->seq;
-                    $succeeded = self::callSucceeded($event->payload);
-                    if ($inside && $succeeded) {
-                        ++$newFacts;
-                    }
-                    if (($event->payload['awaitingConfirmation'] ?? null) === true) {
-                        break;
-                    }
-                    if (array_key_exists('effectObservationSeq', $event->payload)) {
-                        $seq = $event->payload['effectObservationSeq'];
-                        $witness = is_int($seq) ? ($observations[$seq] ?? null) : null;
-                        $valid = $witness !== null && $witness->seq < $event->seq && $witness->seq > $previousCallSeq
-                            && $witness->streamId === $event->streamId && !isset($usedObservations[$seq])
-                            && ($witness->payload['tool'] ?? null) === ($event->payload['tool'] ?? null)
-                            && ($witness->payload['argumentsDigest'] ?? null) === EffectObservation::argumentsDigest($event->payload['arguments'] ?? []);
-                        $observation = EffectObservation::fromArray($valid ? ($witness->payload['observation'] ?? null) : null);
-                        if (is_int($seq)) {
-                            $usedObservations[$seq] = true;
-                        }
-                        if (!$observation->known) {
-                            $unknown = $unknown || ($inside && $succeeded);
-                            break;
-                        }
-                        $diagnostics = array_diff($observation->diagnostics, array_keys($seenDiagnostics));
-                        foreach ($observation->diagnostics as $identity) {
-                            $seenDiagnostics[$identity] = true;
-                        }
-                        if ($inside && $diagnostics !== []) {
-                            ++$newDiagnostics;
-                        }
-                        if (!$succeeded) {
-                            break;
-                        }
-                        $artifacts = array_diff($observation->artifacts, array_keys($seenArtifacts));
-                        $evidence = array_diff($observation->evidence, array_keys($seenEvidence));
-                        foreach ($observation->artifacts as $identity) {
-                            $seenArtifacts[$identity] = true;
-                        }
-                        foreach ($observation->evidence as $identity) {
-                            $seenEvidence[$identity] = true;
-                        }
-                        if ($inside) {
-                            $newArtifacts += $artifacts === [] ? 0 : 1;
-                            $newEvidence += $evidence === [] ? 0 : 1;
-                        }
-                    } elseif ($inside && $succeeded && ($event->payload['mutating'] ?? false) === true) {
-                        // Historical calls and producers without a witness retain their documented proxy.
-                        ++$newArtifacts;
-                    }
+                    self::applyToolCall(
+                        $event,
+                        $inside,
+                        $lastCallSeq,
+                        $observations,
+                        $usedObservations,
+                        $seenDiagnostics,
+                        $seenArtifacts,
+                        $seenEvidence,
+                        $newFacts,
+                        $newDiagnostics,
+                        $newArtifacts,
+                        $newEvidence,
+                        $unknown,
+                    );
 
                     break;
 
@@ -224,6 +195,161 @@ final readonly class ProgressReceipt
             $advancing ? self::ADVANCING : ($unknown ? self::UNKNOWN : self::STALLED),
             $newDiagnostics,
         );
+    }
+
+    /**
+     * @param array<int, Event>   $observations
+     * @param array<int, true>    $usedObservations
+     * @param array<string, true> $seenDiagnostics
+     * @param array<string, true> $seenArtifacts
+     * @param array<string, true> $seenEvidence
+     */
+    private static function applyToolCall(
+        Event $event,
+        bool $inside,
+        int &$lastCallSeq,
+        array $observations,
+        array &$usedObservations,
+        array &$seenDiagnostics,
+        array &$seenArtifacts,
+        array &$seenEvidence,
+        int &$newFacts,
+        int &$newDiagnostics,
+        int &$newArtifacts,
+        int &$newEvidence,
+        bool &$unknown,
+    ): void {
+        $previousCallSeq = $lastCallSeq;
+        $lastCallSeq = $event->seq;
+        $succeeded = self::callSucceeded($event->payload);
+        if ($inside && $succeeded) {
+            ++$newFacts;
+        }
+        if (($event->payload['awaitingConfirmation'] ?? null) === true) {
+            return;
+        }
+
+        if (!array_key_exists('effectObservationSeq', $event->payload)) {
+            if ($inside && $succeeded && ($event->payload['mutating'] ?? false) === true) {
+                // Historical calls and producers without a witness retain their documented proxy.
+                ++$newArtifacts;
+            }
+
+            return;
+        }
+
+        $observation = self::resolveObservation($event, $observations, $usedObservations, $previousCallSeq);
+        if (!$observation->known) {
+            $unknown = $unknown || ($inside && $succeeded);
+
+            return;
+        }
+
+        self::applyKnownObservation(
+            $observation,
+            $inside,
+            $succeeded,
+            $seenDiagnostics,
+            $seenArtifacts,
+            $seenEvidence,
+            $newDiagnostics,
+            $newArtifacts,
+            $newEvidence,
+        );
+    }
+
+    /**
+     * @param array<int, Event> $observations
+     * @param array<int, true>  $usedObservations
+     */
+    private static function resolveObservation(
+        Event $call,
+        array $observations,
+        array &$usedObservations,
+        int $previousCallSeq,
+    ): EffectObservation {
+        $seq = $call->payload['effectObservationSeq'] ?? null;
+        if (!\is_int($seq)) {
+            return EffectObservation::fromArray(null);
+        }
+
+        $witness = $observations[$seq] ?? null;
+        $valid = self::isWitnessValid($witness, $call, $previousCallSeq, $usedObservations, $seq);
+        $usedObservations[$seq] = true;
+
+        return EffectObservation::fromArray($valid && $witness !== null ? ($witness->payload['observation'] ?? null) : null);
+    }
+
+    /**
+     * @param array<int, true> $usedObservations
+     */
+    private static function isWitnessValid(
+        ?Event $witness,
+        Event $call,
+        int $previousCallSeq,
+        array $usedObservations,
+        int $seq,
+    ): bool {
+        if (
+            $witness === null
+            || $witness->seq >= $call->seq
+            || $witness->seq <= $previousCallSeq
+            || $witness->streamId !== $call->streamId
+            || isset($usedObservations[$seq])
+        ) {
+            return false;
+        }
+
+        return ($witness->payload['tool'] ?? null) === ($call->payload['tool'] ?? null)
+            && ($witness->payload['argumentsDigest'] ?? null) === EffectObservation::argumentsDigest($call->payload['arguments'] ?? []);
+    }
+
+    /**
+     * @param array<string, true> $seenDiagnostics
+     * @param array<string, true> $seenArtifacts
+     * @param array<string, true> $seenEvidence
+     */
+    private static function applyKnownObservation(
+        EffectObservation $observation,
+        bool $inside,
+        bool $succeeded,
+        array &$seenDiagnostics,
+        array &$seenArtifacts,
+        array &$seenEvidence,
+        int &$newDiagnostics,
+        int &$newArtifacts,
+        int &$newEvidence,
+    ): void {
+        if (self::recordNovelIdentities($observation->diagnostics, $seenDiagnostics) && $inside) {
+            ++$newDiagnostics;
+        }
+        if (!$succeeded) {
+            return;
+        }
+
+        $novelArtifact = self::recordNovelIdentities($observation->artifacts, $seenArtifacts);
+        $novelEvidence = self::recordNovelIdentities($observation->evidence, $seenEvidence);
+        if ($inside) {
+            $newArtifacts += $novelArtifact ? 1 : 0;
+            $newEvidence += $novelEvidence ? 1 : 0;
+        }
+    }
+
+    /**
+     * @param list<string>        $identities
+     * @param array<string, true> $seen
+     */
+    private static function recordNovelIdentities(array $identities, array &$seen): bool
+    {
+        $novel = false;
+        foreach ($identities as $identity) {
+            if (!isset($seen[$identity])) {
+                $seen[$identity] = true;
+                $novel = true;
+            }
+        }
+
+        return $novel;
     }
 
     /**
