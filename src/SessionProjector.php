@@ -63,300 +63,63 @@ final readonly class SessionProjector
             return null;
         }
 
-        $sesion = str_starts_with($event->streamId, SessionStore::PREFIX)
-            ? substr($event->streamId, \strlen(SessionStore::PREFIX))
-            : $event->streamId;
-
+        $sesion = self::sessionId($event->streamId);
         $base = ['session' => $sesion, 'kind' => $tipo->value, 'at' => $event->seq];
         $p = $event->payload;
 
         return match ($tipo) {
-            SessionEvent::TodoChanged => [
-                ...$base,
-                'kind' => 'card',
-                'card' => [
-                    'id' => \is_string($p['id'] ?? null) ? $p['id'] : '',
-                    'text' => \is_string($p['text'] ?? null) ? $p['text'] : '',
-                    // LA COLUMNA A LA QUE VA y LA QUE DEJA. `from` en `null` significa que nació ahí:
-                    // la tarjeta no cruzó nada, y una superficie que la anime como si hubiera cruzado
-                    // estaría contando un movimiento que no ocurrió.
-                    'to' => \is_string($p['status'] ?? null) ? $p['status'] : '',
-                    'from' => \is_string($p['from'] ?? null) ? $p['from'] : null,
-                    'version' => \is_int($p['version'] ?? null) ? $p['version'] : 1,
-                    'origin' => \is_string($p['origin'] ?? null) ? $p['origin'] : null,
-                    'inheritedFrom' => \is_array($p['inheritedFrom'] ?? null) ? $p['inheritedFrom'] : null,
-                    // WHETHER A `done` IS BACKED BY VERIFIABLE EVIDENCE, so a stateless surface can
-                    // flag an unevidenced done without holding the whole fold. `null` where it does
-                    // not apply — a card that is not `done`, or a stream written before this existed,
-                    // which reads as «unknown», never as «verified».
-                    'evidenced' => \is_bool($p['evidenced'] ?? null) ? $p['evidenced'] : null,
-                ],
-            ],
+            SessionEvent::TodoChanged => self::projectTodoChanged($base, $p),
             // EVIDENCE IS ITS OWN KIND: it does not move a card, it VOUCHES for one. A surface paints
             // it beside the todo it closes — or on its own when it is not yet tied — and the reference
             // is the load-bearing part, because it is what a reader follows to re-check the claim.
-            SessionEvent::EvidenceRecorded => [
-                ...$base,
-                'kind' => 'evidence',
-                'card' => [
-                    'id' => \is_string($p['id'] ?? null) ? $p['id'] : '',
-                    'evidenceKind' => \is_string($p['kind'] ?? null) ? $p['kind'] : '',
-                    'reference' => \is_string($p['reference'] ?? null) ? $p['reference'] : '',
-                    'todo' => \is_string($p['todo'] ?? null) ? $p['todo'] : null,
-                    'detail' => \is_string($p['detail'] ?? null) ? $p['detail'] : null,
-                ],
-            ],
-            SessionEvent::PlanSet => [
-                ...$base,
-                'kind' => 'plan',
-                'plan' => [
-                    'text' => \is_string($p['plan'] ?? null) ? $p['plan'] : '',
-                    'version' => \is_int($p['version'] ?? null) ? $p['version'] : 1,
-                    'supersedes' => \is_int($p['supersedes'] ?? null) ? $p['supersedes'] : null,
-                ],
-            ],
-            SessionEvent::EndedWithOpenWork => [
-                ...$base,
-                'kind' => 'open-work',
-                'ended' => ['todos' => \is_array($p['todos'] ?? null) ? $p['todos'] : []],
-            ],
-            SessionEvent::TodosTransferred => [
-                ...$base,
-                'kind' => 'transferred',
-                'ended' => [
-                    'to' => \is_string($p['to'] ?? null) ? $p['to'] : '',
-                    'todos' => \is_array($p['todos'] ?? null) ? $p['todos'] : [],
-                ],
-            ],
-            SessionEvent::Ended => [
-                ...$base,
-                'kind' => 'ended',
-                'ended' => ['because' => \is_string($p['because'] ?? null) ? $p['because'] : ''],
-            ],
+            SessionEvent::EvidenceRecorded => self::projectEvidenceRecorded($base, $p),
+            SessionEvent::PlanSet => self::projectPlanSet($base, $p),
+            SessionEvent::EndedWithOpenWork => self::projectEndedWithOpenWork($base, $p),
+            SessionEvent::TodosTransferred => self::projectTodosTransferred($base, $p),
+            SessionEvent::Ended => self::projectEnded($base, $p),
             // THE WHOLE QUESTION TRAVELS, not just its text (greenhouse decisions/0257).
-            //
-            // This projected `question` alone, so a surface reading the LIVE stream got a sentence and
-            // nothing to answer it with — while the same pause, read from `agent`'s own response, carried
-            // the options the agent proposed. Measured on a real turn against a local model: the panel
-            // painted the request with an empty row of buttons, because the fact had been narrowed on the
-            // way out. The options are the whole point of a parked question — they are what lets «2» be
-            // an answer from a terminal, a TUI or a chat without being interpreted again.
-            //
-            // Same lesson as `QuestionAnswered` right below, and found the same way: watching a real
-            // session with the page open, not reading this file.
-            SessionEvent::QuestionAsked => [
-                ...$base,
-                'kind' => 'waiting',
-                'ended' => [
-                    'id' => \is_string($p['id'] ?? null) ? $p['id'] : '',
-                    'question' => \is_string($p['question'] ?? null) ? $p['question'] : '',
-                    'options' => array_values(array_filter(
-                        \is_array($p['options'] ?? null) ? $p['options'] : [],
-                        static fn (mixed $o): bool => \is_string($o) && $o !== '',
-                    )),
-                    'why' => \is_string($p['why'] ?? null) ? $p['why'] : '',
-                    // The STABLE code (`permission`, `signature`, `target_not_named`), so a projection can
-                    // group pauses by cause without parsing prose that gets rewritten and translated.
-                    'reason' => \is_string($p['reason'] ?? null) ? $p['reason'] : '',
-                ],
-            ],
-            // ANSWERING PROJECTS: it is what clears the waiting banner. This event translated to
-            // `null` — «does not change what you see» — and that was false for the board: a surface
-            // showing the question kept showing it until the NEXT event arrived, so an answer
-            // without a resumption left an already-answered question on screen. Found watching a
-            // real session with the page open, not reading this file.
-            //
-            // The attribution travels whole and untouched: actor and executor are two identities,
-            // both already in the fact, and a surface that wants to say WHO answered must not have
-            // to re-derive it.
-            SessionEvent::QuestionAnswered => [
-                ...$base,
-                'kind' => 'answered',
-                'answered' => [
-                    // WHICH question was answered (greenhouse decisions/0258). The fact carries the id
-                    // and this dropped it, so a surface showing the request could not tell that THIS one
-                    // had been decided — and a decision taken on another device left the buttons live on
-                    // every other, as if nothing had happened. Third case of the same narrowing in this
-                    // file; the rule is in decisions/0257 and it has now been paid for three times.
-                    'id' => \is_string($p['id'] ?? null) ? $p['id'] : '',
-                    'answer' => \is_string($p['answer'] ?? null) ? $p['answer'] : '',
-                    'by' => \is_array($p['by'] ?? null) ? $p['by'] : null,
-                    'executor' => \is_string($p['executor'] ?? null) ? $p['executor'] : null,
-                ],
-            ],
+            SessionEvent::QuestionAsked => self::projectQuestionAsked($base, $p),
+            // ANSWERING PROJECTS: it is what clears the waiting banner (greenhouse decisions/0258).
+            SessionEvent::QuestionAnswered => self::projectQuestionAnswered($base, $p),
             // ── ACTIVIDAD: EN QUÉ ESTÁ LA SESIÓN AHORA MISMO ───────────────────────────────
-            //
-            // Un turno y una llamada a herramienta no cambian el TABLERO —ninguna tarjeta se mueve—
-            // pero sí cambian lo que una pantalla tiene que estar diciendo mientras se espera. La
-            // primera versión de este proyector los mandaba a `null` porque el tablero no los pinta,
-            // y ahí estaba el error: **«el tablero no lo pinta» no es «no es proyectable»**.
-            //
-            // Se proyectan una vez y cada superficie filtra lo que le sirve. La alternativa —una
-            // segunda traducción para la actividad— sería la copia que esta clase existe para no
-            // tener: dos lecturas del mismo stream que divergen en el evento que nadie probó.
-            // Y LLEVA SU CONTENIDO (greenhouse decisions/0258).
-            //
-            // Proyectaba sólo el ESTADO en que el turno dejó la sesión, así que la respuesta del agente
-            // viajaba únicamente en la respuesta del `POST /agent` — y eso da por hecho que quien
-            // pregunta y quien mira son el mismo. Con dos superficies abiertas sobre una sesión, una veía
-            // la respuesta y la otra no; Rod lo pidió al revés: empezar en el Desktop, seguir en el
-            // móvil, y que los demás dispositivos también.
-            //
-            // El `kind` y el `state` NO cambian: quien ya filtra por ellos no se entera. Y no se añade
-            // una segunda traducción del mismo evento — sería la copia que esta clase existe para no
-            // tener. Un turno se proyecta una vez, entero, y cada superficie toma lo que le sirve.
-            SessionEvent::Turn => [
-                ...$base,
-                'kind' => 'activity',
-                'activity' => [
-                    // `user` significa que la pregunta ya está guardada y el modelo tiene la palabra;
-                    // `assistant`, que contestó. Son los dos extremos de la espera.
-                    'state' => \is_string($p['role'] ?? null) && $p['role'] === 'assistant' ? 'ready' : 'thinking',
-                    'detail' => null,
-                    'role' => \is_string($p['role'] ?? null) ? $p['role'] : '',
-                    'text' => \is_string($p['content'] ?? null) ? $p['content'] : '',
-                ],
-            ],
-            // THE LAST RING OF EVERY RUN (greenhouse decisions/0514). A run that ends without a final
-            // answer — a stall, the step cap, a truncation, a failure, a context pause — writes no
-            // assistant turn, and this fact was projected to nothing: a live surface heard the run's
-            // last tool call and then silence (evidence/1041, d3 and d5: no closing ring, the witness
-            // neither). Its own kind, so no surface that filters `activity` reads it as a turn; one
-            // that only needs to know «something happened» (the Desktop re-reads on every ring) now
-            // hears the end of every run, whatever ended it.
-            SessionEvent::RunTerminated => [
-                ...$base,
-                'kind' => 'run_ended',
-                'run' => [
-                    'reason' => \is_string($p['reason'] ?? null) ? $p['reason'] : '',
-                ],
-            ],
+            // Un turno se proyecta una vez, entero, y cada superficie toma lo que le sirve (greenhouse decisions/0258).
+            SessionEvent::Turn => self::projectTurn($base, $p),
+            // THE LAST RING OF EVERY RUN (greenhouse decisions/0514).
+            SessionEvent::RunTerminated => self::projectRunTerminated($base, $p),
             // A MESSAGE IS ITS OWN KIND, not an activity turn.
-            //
-            // Folding it into `activity` would tell a surface «the model is thinking» when what
-            // actually happened is that somebody in the tree said something — and the sender would be
-            // lost, which is the one detail a reader needs to tell a correction from an answer.
-            SessionEvent::MessageSent => [
-                ...$base,
-                'kind' => 'message',
-                'message' => [
-                    'from' => \is_string($p['from'] ?? null) ? $p['from'] : '(unknown)',
-                    'content' => \is_string($p['content'] ?? null) ? $p['content'] : '',
-                ],
-            ],
-            SessionEvent::ToolCalled => [
-                ...$base,
-                'kind' => 'activity',
-                'activity' => [
-                    'state' => 'tool',
-                    // EL NOMBRE, que es lo que hace observable que algo pasa: un texto fijo durante
-                    // dieciséis segundos no distingue trabajo de cuelgue; un nombre que cambia sí.
-                    'detail' => \is_string($p['tool'] ?? null) ? $p['tool'] : null,
-                    'mutating' => ($p['mutating'] ?? false) === true,
-                    'ok' => ($p['ok'] ?? true) === true,
-                    // LO QUE LA HERRAMIENTA CONTESTÓ, para que una superficie pueda ARMAR la vista
-                    // del dato en vez de enseñar la transcripción que el modelo hizo de él.
-                    //
-                    // Va por aquí y no por una segunda lectura del stream: esta clase es la única
-                    // traducción, y dos lecturas del mismo evento divergen en el caso que nadie
-                    // probó. Viaja tal cual quedó guardado —recortado por quien lo guardó— así que
-                    // quien lo consuma tiene que tolerar que no parsee: un resultado a medias es un
-                    // texto, no una tabla, y fingir lo contrario sería inventar filas.
-                    'result' => \is_string($p['result'] ?? null) ? $p['result'] : null,
-                ],
-            ],
+            SessionEvent::MessageSent => self::projectMessageSent($base, $p),
+            SessionEvent::ToolCalled => self::projectToolCalled($base, $p),
+            // The ordering obligation is painted because it explains why a call did not proceed.
+            SessionEvent::PrerequisiteSet => self::projectPrerequisiteSet($base, $p),
+            SessionEvent::OptionRemoved => self::projectOptionRemoved($base, $p),
+            // THE GOAL CHANGING IS PAINTED (greenhouse decisions/0202).
+            SessionEvent::GoalChanged => self::projectGoalChanged($base, $p),
             // Lo que no cambia lo que se ve: permisos, compactación, cambios de modo, apertura, y
             // el cierre de la ventana para contestar. Van explícitos y no en un `default`
             // para que agregar un evento nuevo obligue a decidir si se pinta — un `default`
             // silencioso haría que el siguiente hecho nazca invisible.
-            // LA MESA CAMBIÓ, y eso se pinta: una superficie que muestre lo que el agente puede hacer
-            // tiene que enterarse. El tablero lo ignora —no es una tarjeta— y una terminal puede
-            // decirlo; cada superficie filtra, como con `activity`.
-            // The ordering obligation is painted because it explains why a call did not proceed:
-            // without it a surface shows a refusal with no visible cause, and whoever looks reads it
-            // as a failure.
-            SessionEvent::PrerequisiteSet => [
-                ...$base,
-                'kind' => 'prerequisite-set',
-                'activity' => [
-                    'state' => 'prerequisite-set',
-                    'detail' => implode(', ', array_filter(
-                        \is_array($p['tools'] ?? null) ? $p['tools'] : [],
-                        static fn ($t): bool => \is_string($t),
-                    )) ?: null,
-                ],
-            ],
-            SessionEvent::OptionRemoved => [
-                ...$base,
-                'kind' => 'option-removed',
-                'activity' => [
-                    'state' => 'option-removed',
-                    'detail' => \is_string($p['option'] ?? null) ? $p['option'] : null,
-                    // EL CÓDIGO va aparte del mensaje: una superficie agrupa por código y muestra el
-                    // mensaje, y ninguna tiene que leer prosa para saber de qué motivo se trata.
-                    'why' => \is_string($p['reason']['code'] ?? null) ? $p['reason']['code'] : null,
-                    'detailWhy' => \is_string($p['reason']['message'] ?? null) ? $p['reason']['message'] : null,
-                ],
-            ],
-            // THE GOAL CHANGING IS PAINTED (greenhouse decisions/0202): the human moved the standing
-            // ask of the session, and whoever reads the transcript must see where it moved and to what.
-            // An empty goal is a clearing, and it is painted too — a null detail says «no standing goal».
-            SessionEvent::GoalChanged => [
-                ...$base,
-                'kind' => 'goal-changed',
-                'activity' => [
-                    'state' => 'goal-changed',
-                    'detail' => \is_string($p['goal'] ?? null) && $p['goal'] !== '' ? $p['goal'] : null,
-                ],
-            ],
-            // ── THE EXECUTED OPERATION IS NOT A PER-EVENT CARD (greenhouse evidence/0284 → 0285) ────
             //
-            // evidence/0284 first made this a per-event card, one per operation. evidence/0285 measured
-            // that the wrong granularity: a real workday had 18 tool calls but 2 governed operations,
-            // and one turn's eight tool calls were one unit of work. The board's unit is the assistant
-            // TURN, folded by {@see boardCards()} from the whole stream — so a single operation is no
-            // longer a card on its own. Here it stays audit material, read from the stream where an
-            // audit looks; the board's fold reads it too, as one fact of a turn.
+            // ── THE EXECUTED OPERATION IS NOT A PER-EVENT CARD (greenhouse evidence/0284 → 0285) ────
+            // The board's unit is the assistant TURN, folded by {@see boardCards()} from the whole stream.
             SessionEvent::OperationExecuted,
             // ── LA ENTRADA NO SE PROYECTA AQUI, Y ES UNA DECISION ───────────────────────────
-            //
-            // Esta es la vista del HUMANO en vivo: lo que esta pasando y lo que espera respuesta. La
-            // entrada del agente —cuantas herramientas le ofrecieron, que contexto recibio— es un
-            // renglon por turno que ese lector no pidio, y una superficie que en cada linea aclara
-            // algo que nadie necesita se vuelve ilegible.
-            //
-            // No es que se pierda: vive en el stream y la superficie de desarrollador la lee de ahi.
-            // Que el humano pueda verla NO exige que la vea siempre.
-            // EL `system` NO SE PINTA. Es la ENTRADA del agente, igual que `ModelCalled`, y quien mira
-            // la pantalla está viendo lo que pasó, no lo que se mandó. Pintarlo metería en la corrida
-            // un renglón de kilobytes que nadie pidió, cada vez que alguien toca la configuración.
+            // Esta es la vista del HUMANO en vivo: lo que esta pasando y lo que espera respuesta.
             SessionEvent::SystemSet,
-            // THE OWNERSHIP ASSERTION IS NOT PAINTED, and that is a decision the exhaustive match
-            // forces. Painting it would put a signature block on the live human's screen as if it
-            // meant something there — and on this surface, unverified, it means nothing yet: the
-            // grade only exists after re-verification at consumption (greenhouse decisions/0056,
-            // evidence/0254). Whoever needs it reads it from the fold, where its docblock says
-            // what it is not.
+            // THE OWNERSHIP ASSERTION IS NOT PAINTED: unverified on this surface, it means nothing
+            // yet (greenhouse decisions/0056, evidence/0254).
             SessionEvent::OwnershipAsserted,
-            // The sequence receipt and its citations are audit material with the same caveat: a
-            // signature block on the live screen means nothing until someone re-verifies it.
+            // The sequence receipt and its citations are audit material with the same caveat.
             SessionEvent::SequenceAuthorized,
             SessionEvent::AuthorizationCited,
             SessionEvent::AuthorizationReleased,
-            // A composition receipt is for the AUDIT surface (greenhouse decisions/0059,
-            // evidence/0240), not for the live agent transcript — this projector renders the
-            // conversation, and the receipt is read from the stream by render-audit instead.
+            // A composition receipt is for the AUDIT surface (greenhouse decisions/0059, evidence/0240).
             SessionEvent::CeilingComposed,
-            // Trial facts (greenhouse decisions/0069) are audit material too: what ran in a copy, what
-            // was promoted, what was discarded — read from the stream, not painted in the transcript.
+            // Trial facts (greenhouse decisions/0069) are audit material too.
             SessionEvent::TrialRunRecorded,
             SessionEvent::EffectObserved,
             SessionEvent::TrialPromoted,
             SessionEvent::TrialDiscarded,
-            // A paused/resumed sequence (H-PERSIST-1, greenhouse decisions/0076) is not painted by
-            // THIS projector either — same decision as QuestionAsked's sibling facts above: this is
-            // the live human transcript, and a sequence's own surface reads its cursor from the
-            // stream directly, not from a per-event translation nobody asked this one to produce.
+            // A paused/resumed sequence (H-PERSIST-1, greenhouse decisions/0076) is not painted here.
             SessionEvent::SequencePaused,
             SessionEvent::SequenceResumed,
             SessionEvent::ModelCalled,
@@ -367,9 +130,7 @@ final readonly class SessionProjector
             SessionEvent::AnswerWindowClosed,
             SessionEvent::PermissionGranted,
             SessionEvent::PermissionRevoked,
-            // A recorded compensation is a RECIPE, not a turn: it says what would undo the call the
-            // human just watched, and painting it in the live transcript would read as something
-            // having happened. What did happen is the ToolCalled it cites, already painted above.
+            // A recorded compensation is a RECIPE, not a turn.
             SessionEvent::CompensationRecorded,
             SessionEvent::ModeChanged => null,
         };
@@ -428,19 +189,12 @@ final readonly class SessionProjector
                 continue;
             }
             if ($sesion === '') {
-                $sesion = str_starts_with($event->streamId, SessionStore::PREFIX)
-                    ? substr($event->streamId, \strlen(SessionStore::PREFIX))
-                    : $event->streamId;
+                $sesion = self::sessionId($event->streamId);
             }
             $p = $event->payload;
 
             if ($tipo === SessionEvent::Turn) {
-                // ANY turn opens a work cycle, not only an assistant one. A real agent loop records a
-                // USER turn, then its work (tools/operations), then the ASSISTANT response — the work
-                // lives BETWEEN a user turn and the assistant turn that closes it. Keying only on
-                // assistant turns lost every real run's cards (greenhouse evidence/0287, caught by the
-                // pin's method: a live model, not a hand-seeded stream where the assistant turn is
-                // written first). The cycle a card belongs to is the last turn opened before its work.
+                // ANY turn opens a work cycle, not only an assistant one (greenhouse evidence/0287).
                 $turnSeq = $event->seq;
                 $ultimoTurno = $event->seq;
 
@@ -451,41 +205,14 @@ final readonly class SessionProjector
                 if ($turnSeq === null) {
                     continue; // work before any turn belongs to no cycle
                 }
-                $esOperacion = $tipo === SessionEvent::OperationExecuted;
-                $nombre = $esOperacion
-                    ? (\is_string($p['operation'] ?? null) ? $p['operation'] : '?')
-                    : (\is_string($p['tool'] ?? null) ? $p['tool'] : '?');
-                $muta = $esOperacion || ($p['mutating'] ?? false) === true;
-                $clave = 'turn:' . $turnSeq;
-                if (! isset($turnCards[$clave])) {
-                    $turnCards[$clave] = [
-                        'session' => $sesion,
-                        'kind' => 'card',
-                        'at' => $turnSeq,
-                        'card' => ['id' => $clave, 'operations' => [], 'mutated' => false, 'text' => '', 'to' => 'done', 'from' => null, 'origin' => 'turn'],
-                    ];
-                }
-                $turnCards[$clave]['card']['operations'][] = $nombre;
-                $turnCards[$clave]['card']['mutated'] = $turnCards[$clave]['card']['mutated'] || $muta;
-                $turnCards[$clave]['card']['text'] = implode(' · ', $turnCards[$clave]['card']['operations']);
+                self::recordTurnCardWork($turnCards, $sesion, $turnSeq, $tipo, $p);
 
                 continue;
             }
 
             if ($tipo === SessionEvent::TodoChanged) {
-                $id = \is_string($p['id'] ?? null) ? $p['id'] : '';
-                $todoCards[$id] = [
-                    'session' => $sesion,
-                    'kind' => 'card',
-                    'at' => $event->seq,
-                    'card' => [
-                        'id' => $id,
-                        'text' => \is_string($p['text'] ?? null) ? $p['text'] : '',
-                        'to' => \is_string($p['status'] ?? null) ? $p['status'] : '',
-                        'from' => \is_string($p['from'] ?? null) ? $p['from'] : null,
-                        'origin' => 'todo',
-                    ],
-                ];
+                $id = self::stringField($p, 'id');
+                $todoCards[$id] = self::boardTodoCard($sesion, $event->seq, $id, $p);
             }
         }
 
@@ -512,5 +239,432 @@ final readonly class SessionProjector
         }
 
         return array_values(array_merge($turnCards, $todoCards));
+    }
+
+    /**
+     * @param array{session: string, kind: string, at: int} $base
+     * @param array<string, mixed>                          $p
+     *
+     * @return array{session: string, kind: string, at: int, card: array<string, mixed>}
+     */
+    private static function projectTodoChanged(array $base, array $p): array
+    {
+        return [
+            ...$base,
+            'kind' => 'card',
+            'card' => [
+                'id' => self::stringField($p, 'id'),
+                'text' => self::stringField($p, 'text'),
+                // LA COLUMNA A LA QUE VA y LA QUE DEJA. `from` en `null` significa que nació ahí:
+                // la tarjeta no cruzó nada, y una superficie que la anime como si hubiera cruzado
+                // estaría contando un movimiento que no ocurrió.
+                'to' => self::stringField($p, 'status'),
+                'from' => self::nullableStringField($p, 'from'),
+                'version' => self::intField($p, 'version', 1),
+                'origin' => self::nullableStringField($p, 'origin'),
+                'inheritedFrom' => self::nullableArrayField($p, 'inheritedFrom'),
+                // WHETHER A `done` IS BACKED BY VERIFIABLE EVIDENCE, so a stateless surface can
+                // flag an unevidenced done without holding the whole fold.
+                'evidenced' => self::nullableBoolField($p, 'evidenced'),
+            ],
+        ];
+    }
+
+    /**
+     * @param array{session: string, kind: string, at: int} $base
+     * @param array<string, mixed>                          $p
+     *
+     * @return array{session: string, kind: string, at: int, card: array<string, mixed>}
+     */
+    private static function projectEvidenceRecorded(array $base, array $p): array
+    {
+        return [
+            ...$base,
+            'kind' => 'evidence',
+            'card' => [
+                'id' => self::stringField($p, 'id'),
+                'evidenceKind' => self::stringField($p, 'kind'),
+                'reference' => self::stringField($p, 'reference'),
+                'todo' => self::nullableStringField($p, 'todo'),
+                'detail' => self::nullableStringField($p, 'detail'),
+            ],
+        ];
+    }
+
+    /**
+     * @param array{session: string, kind: string, at: int} $base
+     * @param array<string, mixed>                          $p
+     *
+     * @return array{session: string, kind: string, at: int, plan: array<string, mixed>}
+     */
+    private static function projectPlanSet(array $base, array $p): array
+    {
+        return [
+            ...$base,
+            'kind' => 'plan',
+            'plan' => [
+                'text' => self::stringField($p, 'plan'),
+                'version' => self::intField($p, 'version', 1),
+                'supersedes' => self::nullableIntField($p, 'supersedes'),
+            ],
+        ];
+    }
+
+    /**
+     * @param array{session: string, kind: string, at: int} $base
+     * @param array<string, mixed>                          $p
+     *
+     * @return array{session: string, kind: string, at: int, ended: array<string, mixed>}
+     */
+    private static function projectEndedWithOpenWork(array $base, array $p): array
+    {
+        return [
+            ...$base,
+            'kind' => 'open-work',
+            'ended' => ['todos' => self::arrayField($p, 'todos')],
+        ];
+    }
+
+    /**
+     * @param array{session: string, kind: string, at: int} $base
+     * @param array<string, mixed>                          $p
+     *
+     * @return array{session: string, kind: string, at: int, ended: array<string, mixed>}
+     */
+    private static function projectTodosTransferred(array $base, array $p): array
+    {
+        return [
+            ...$base,
+            'kind' => 'transferred',
+            'ended' => [
+                'to' => self::stringField($p, 'to'),
+                'todos' => self::arrayField($p, 'todos'),
+            ],
+        ];
+    }
+
+    /**
+     * @param array{session: string, kind: string, at: int} $base
+     * @param array<string, mixed>                          $p
+     *
+     * @return array{session: string, kind: string, at: int, ended: array<string, mixed>}
+     */
+    private static function projectEnded(array $base, array $p): array
+    {
+        return [
+            ...$base,
+            'kind' => 'ended',
+            'ended' => ['because' => self::stringField($p, 'because')],
+        ];
+    }
+
+    /**
+     * @param array{session: string, kind: string, at: int} $base
+     * @param array<string, mixed>                          $p
+     *
+     * @return array{session: string, kind: string, at: int, ended: array<string, mixed>}
+     */
+    private static function projectQuestionAsked(array $base, array $p): array
+    {
+        return [
+            ...$base,
+            'kind' => 'waiting',
+            'ended' => [
+                'id' => self::stringField($p, 'id'),
+                'question' => self::stringField($p, 'question'),
+                'options' => array_values(array_filter(
+                    self::arrayField($p, 'options'),
+                    static fn (mixed $o): bool => \is_string($o) && $o !== '',
+                )),
+                'why' => self::stringField($p, 'why'),
+                // The STABLE code (`permission`, `signature`, `target_not_named`), so a projection can
+                // group pauses by cause without parsing prose that gets rewritten and translated.
+                'reason' => self::stringField($p, 'reason'),
+            ],
+        ];
+    }
+
+    /**
+     * @param array{session: string, kind: string, at: int} $base
+     * @param array<string, mixed>                          $p
+     *
+     * @return array{session: string, kind: string, at: int, answered: array<string, mixed>}
+     */
+    private static function projectQuestionAnswered(array $base, array $p): array
+    {
+        return [
+            ...$base,
+            'kind' => 'answered',
+            'answered' => [
+                // WHICH question was answered (greenhouse decisions/0258); actor and executor travel untouched.
+                'id' => self::stringField($p, 'id'),
+                'answer' => self::stringField($p, 'answer'),
+                'by' => self::nullableArrayField($p, 'by'),
+                'executor' => self::nullableStringField($p, 'executor'),
+            ],
+        ];
+    }
+
+    /**
+     * @param array{session: string, kind: string, at: int} $base
+     * @param array<string, mixed>                          $p
+     *
+     * @return array{session: string, kind: string, at: int, activity: array<string, mixed>}
+     */
+    private static function projectTurn(array $base, array $p): array
+    {
+        $role = self::stringField($p, 'role');
+
+        return [
+            ...$base,
+            'kind' => 'activity',
+            'activity' => [
+                // `user` significa que la pregunta ya está guardada y el modelo tiene la palabra;
+                // `assistant`, que contestó. Son los dos extremos de la espera.
+                'state' => $role === 'assistant' ? 'ready' : 'thinking',
+                'detail' => null,
+                'role' => $role,
+                'text' => self::stringField($p, 'content'),
+            ],
+        ];
+    }
+
+    /**
+     * @param array{session: string, kind: string, at: int} $base
+     * @param array<string, mixed>                          $p
+     *
+     * @return array{session: string, kind: string, at: int, run: array{reason: string}}
+     */
+    private static function projectRunTerminated(array $base, array $p): array
+    {
+        return [
+            ...$base,
+            'kind' => 'run_ended',
+            'run' => [
+                'reason' => self::stringField($p, 'reason'),
+            ],
+        ];
+    }
+
+    /**
+     * @param array{session: string, kind: string, at: int} $base
+     * @param array<string, mixed>                          $p
+     *
+     * @return array{session: string, kind: string, at: int, message: array<string, mixed>}
+     */
+    private static function projectMessageSent(array $base, array $p): array
+    {
+        return [
+            ...$base,
+            'kind' => 'message',
+            'message' => [
+                'from' => self::stringField($p, 'from', '(unknown)'),
+                'content' => self::stringField($p, 'content'),
+            ],
+        ];
+    }
+
+    /**
+     * @param array{session: string, kind: string, at: int} $base
+     * @param array<string, mixed>                          $p
+     *
+     * @return array{session: string, kind: string, at: int, activity: array<string, mixed>}
+     */
+    private static function projectToolCalled(array $base, array $p): array
+    {
+        return [
+            ...$base,
+            'kind' => 'activity',
+            'activity' => [
+                'state' => 'tool',
+                // EL NOMBRE, que es lo que hace observable que algo pasa.
+                'detail' => self::nullableStringField($p, 'tool'),
+                'mutating' => ($p['mutating'] ?? false) === true,
+                'ok' => ($p['ok'] ?? true) === true,
+                // LO QUE LA HERRAMIENTA CONTESTÓ, tal cual quedó guardado.
+                'result' => self::nullableStringField($p, 'result'),
+            ],
+        ];
+    }
+
+    /**
+     * @param array{session: string, kind: string, at: int} $base
+     * @param array<string, mixed>                          $p
+     *
+     * @return array{session: string, kind: string, at: int, activity: array<string, mixed>}
+     */
+    private static function projectPrerequisiteSet(array $base, array $p): array
+    {
+        return [
+            ...$base,
+            'kind' => 'prerequisite-set',
+            'activity' => [
+                'state' => 'prerequisite-set',
+                'detail' => implode(', ', array_filter(
+                    self::arrayField($p, 'tools'),
+                    static fn (mixed $t): bool => \is_string($t),
+                )) ?: null,
+            ],
+        ];
+    }
+
+    /**
+     * @param array{session: string, kind: string, at: int} $base
+     * @param array<string, mixed>                          $p
+     *
+     * @return array{session: string, kind: string, at: int, activity: array<string, mixed>}
+     */
+    private static function projectOptionRemoved(array $base, array $p): array
+    {
+        $reason = self::arrayField($p, 'reason');
+
+        return [
+            ...$base,
+            'kind' => 'option-removed',
+            'activity' => [
+                'state' => 'option-removed',
+                'detail' => self::nullableStringField($p, 'option'),
+                // EL CÓDIGO va aparte del mensaje: una superficie agrupa por código y muestra el
+                // mensaje, y ninguna tiene que leer prosa para saber de qué motivo se trata.
+                'why' => self::nullableStringField($reason, 'code'),
+                'detailWhy' => self::nullableStringField($reason, 'message'),
+            ],
+        ];
+    }
+
+    /**
+     * @param array{session: string, kind: string, at: int} $base
+     * @param array<string, mixed>                          $p
+     *
+     * @return array{session: string, kind: string, at: int, activity: array<string, mixed>}
+     */
+    private static function projectGoalChanged(array $base, array $p): array
+    {
+        $goal = self::stringField($p, 'goal');
+
+        return [
+            ...$base,
+            'kind' => 'goal-changed',
+            'activity' => [
+                'state' => 'goal-changed',
+                'detail' => $goal !== '' ? $goal : null,
+            ],
+        ];
+    }
+
+    /**
+     * @param array<string, array{session: string, kind: string, at: int, card: array<string, mixed>}> $turnCards
+     * @param array<string, mixed>                                                                     $p
+     */
+    private static function recordTurnCardWork(
+        array &$turnCards,
+        string $sesion,
+        int $turnSeq,
+        SessionEvent $tipo,
+        array $p,
+    ): void {
+        $esOperacion = $tipo === SessionEvent::OperationExecuted;
+        $nombre = self::stringField($p, $esOperacion ? 'operation' : 'tool', '?');
+        $muta = $esOperacion || ($p['mutating'] ?? false) === true;
+        $clave = 'turn:' . $turnSeq;
+        if (!isset($turnCards[$clave])) {
+            $turnCards[$clave] = [
+                'session' => $sesion,
+                'kind' => 'card',
+                'at' => $turnSeq,
+                'card' => ['id' => $clave, 'operations' => [], 'mutated' => false, 'text' => '', 'to' => 'done', 'from' => null, 'origin' => 'turn'],
+            ];
+        }
+        $turnCards[$clave]['card']['operations'][] = $nombre;
+        $turnCards[$clave]['card']['mutated'] = $turnCards[$clave]['card']['mutated'] || $muta;
+        $turnCards[$clave]['card']['text'] = implode(' · ', $turnCards[$clave]['card']['operations']);
+    }
+
+    /**
+     * @param array<string, mixed> $p
+     *
+     * @return array{session: string, kind: string, at: int, card: array<string, mixed>}
+     */
+    private static function boardTodoCard(string $sesion, int $seq, string $id, array $p): array
+    {
+        return [
+            'session' => $sesion,
+            'kind' => 'card',
+            'at' => $seq,
+            'card' => [
+                'id' => $id,
+                'text' => self::stringField($p, 'text'),
+                'to' => self::stringField($p, 'status'),
+                'from' => self::nullableStringField($p, 'from'),
+                'origin' => 'todo',
+            ],
+        ];
+    }
+
+    private static function sessionId(string $streamId): string
+    {
+        return str_starts_with($streamId, SessionStore::PREFIX)
+            ? substr($streamId, \strlen(SessionStore::PREFIX))
+            : $streamId;
+    }
+
+    /**
+     * @param array<mixed> $payload
+     */
+    private static function stringField(array $payload, string $key, string $default = ''): string
+    {
+        return \is_string($payload[$key] ?? null) ? $payload[$key] : $default;
+    }
+
+    /**
+     * @param array<mixed> $payload
+     */
+    private static function nullableStringField(array $payload, string $key): ?string
+    {
+        return \is_string($payload[$key] ?? null) ? $payload[$key] : null;
+    }
+
+    /**
+     * @param array<mixed> $payload
+     */
+    private static function intField(array $payload, string $key, int $default): int
+    {
+        return \is_int($payload[$key] ?? null) ? $payload[$key] : $default;
+    }
+
+    /**
+     * @param array<mixed> $payload
+     */
+    private static function nullableIntField(array $payload, string $key): ?int
+    {
+        return \is_int($payload[$key] ?? null) ? $payload[$key] : null;
+    }
+
+    /**
+     * @param array<mixed> $payload
+     *
+     * @return array<mixed>
+     */
+    private static function arrayField(array $payload, string $key): array
+    {
+        return \is_array($payload[$key] ?? null) ? $payload[$key] : [];
+    }
+
+    /**
+     * @param array<mixed> $payload
+     *
+     * @return array<mixed>|null
+     */
+    private static function nullableArrayField(array $payload, string $key): ?array
+    {
+        return \is_array($payload[$key] ?? null) ? $payload[$key] : null;
+    }
+
+    /**
+     * @param array<mixed> $payload
+     */
+    private static function nullableBoolField(array $payload, string $key): ?bool
+    {
+        return \is_bool($payload[$key] ?? null) ? $payload[$key] : null;
     }
 }

@@ -82,6 +82,33 @@ final class SessionObservation
             return new self($session, false, self::sinContestar(), array_keys(self::PREGUNTAS));
         }
 
+        $facts = self::collectStreamFacts($eventos);
+        $answers = self::buildAnswers($facts);
+
+        $mudas = [];
+        foreach ($answers as $clave => $r) {
+            if ($r['answered'] === false) {
+                $mudas[] = $clave;
+            }
+        }
+
+        return new self($session, true, $answers, $mudas);
+    }
+
+    /**
+     * @param list<\Milpa\EventStore\Event> $eventos
+     *
+     * @return array{
+     *     systems: array<string, string>,
+     *     entradas: list<array<string, mixed>>,
+     *     retiros: list<array{seq: int, tool: string, code: string, message: string}>,
+     *     llamadas: list<array{seq: int, tool: string, arguments: array<mixed>, ok: bool, mutating: bool, awaitingConfirmation: ?bool, result: string, chars: int, resultChars: ?int, truncated: ?bool}>,
+     *     compuertas: list<array{seq: int, id: string, reason: ?string, question: string}>,
+     *     turnos: list<array{seq: int, role: string, chars: int}>
+     * }
+     */
+    private static function collectStreamFacts(array $eventos): array
+    {
         $entradas = [];
         $llamadas = [];
         $compuertas = [];
@@ -94,12 +121,7 @@ final class SessionObservation
             $p = (array) $e->payload;
 
             switch (SessionEvent::tryFrom($e->type)) {
-                // EL TEXTO DEL `system`, LEÍDO DE ESTA SESIÓN Y DE NINGUNA OTRA.
-                //
-                // Es lo que hace que la referencia no sea una deuda: la vista resuelve con los
-                // eventos que ya tiene delante, sin índice y sin preguntarle a otro stream. En
-                // cuanto necesitara algo de afuera sabría menos que su canal, que es lo que
-                // `decisions/0035` prohíbe.
+                // EL TEXTO DEL `system`, LEÍDO DE ESTA SESIÓN Y DE NINGUNA OTRA (decisions/0035).
                 case SessionEvent::SystemSet:
                     $systems[(string) ($p['ref'] ?? '')] = (string) ($p['system'] ?? '');
 
@@ -110,50 +132,19 @@ final class SessionObservation
 
                     break;
 
-                    // LA OMISIÓN LA DECLARA QUIEN RETIRA, en el momento de retirar y con un código
-                    // estable. No hace falta un declarante nuevo: ya estaba en el stream, y lo que
-                    // faltaba era leerlo. *Una vista que no lee todo su canal miente con la misma
-                    // confianza que una que inventa.*
+                    // LA OMISIÓN LA DECLARA QUIEN RETIRA, en el momento de retirar y con un código estable.
                 case SessionEvent::OptionRemoved:
-                    $retiros[] = [
-                        'seq' => $e->seq,
-                        'tool' => (string) ($p['option'] ?? '?'),
-                        'code' => \is_array($p['reason'] ?? null) ? (string) ($p['reason']['code'] ?? '?') : '?',
-                        'message' => \is_array($p['reason'] ?? null) ? (string) ($p['reason']['message'] ?? '') : '',
-                    ];
+                    $retiros[] = self::withdrawalRecord($e->seq, $p);
 
                     break;
 
                 case SessionEvent::ToolCalled:
-                    $guardado = (string) ($p['result'] ?? '');
-                    // Lo que midió de verdad SÓLO si alguien lo declaró. No se deduce de la cadena
-                    // guardada: una cadena cortada y una completa del mismo largo son idénticas.
-                    $medida = \is_int($p['resultChars'] ?? null) ? $p['resultChars'] : null;
-
-                    $llamadas[] = [
-                        'seq' => $e->seq,
-                        'tool' => (string) ($p['tool'] ?? '?'),
-                        'arguments' => (array) ($p['arguments'] ?? []),
-                        'ok' => ($p['ok'] ?? true) === true,
-                        'mutating' => ($p['mutating'] ?? false) === true,
-                        // Pedir no es haber hecho: se lee sólo si alguien lo declaró, porque de un
-                        // «ok» sobre una operación que muta no se deduce cuál de las dos cosas pasó.
-                        'awaitingConfirmation' => \is_bool($p['awaitingConfirmation'] ?? null) ? $p['awaitingConfirmation'] : null,
-                        'result' => $guardado,
-                        'chars' => mb_strlen($guardado),
-                        'resultChars' => $medida,
-                        'truncated' => $medida === null ? null : $medida > mb_strlen($guardado),
-                    ];
+                    $llamadas[] = self::toolCallRecord($e->seq, $p);
 
                     break;
 
                 case SessionEvent::QuestionAsked:
-                    $compuertas[] = [
-                        'seq' => $e->seq,
-                        'id' => (string) ($p['id'] ?? '?'),
-                        'reason' => \is_string($p['reason'] ?? null) ? $p['reason'] : null,
-                        'question' => (string) ($p['question'] ?? ''),
-                    ];
+                    $compuertas[] = self::gateRecord($e->seq, $p);
 
                     break;
 
@@ -171,9 +162,93 @@ final class SessionObservation
             }
         }
 
+        return [
+            'systems' => $systems,
+            'entradas' => $entradas,
+            'retiros' => $retiros,
+            'llamadas' => $llamadas,
+            'compuertas' => $compuertas,
+            'turnos' => $turnos,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $p
+     *
+     * @return array{seq: int, tool: string, code: string, message: string}
+     */
+    private static function withdrawalRecord(int $seq, array $p): array
+    {
+        $reason = \is_array($p['reason'] ?? null) ? $p['reason'] : [];
+
+        return [
+            'seq' => $seq,
+            'tool' => (string) ($p['option'] ?? '?'),
+            'code' => (string) ($reason['code'] ?? '?'),
+            'message' => (string) ($reason['message'] ?? ''),
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $p
+     *
+     * @return array{seq: int, tool: string, arguments: array<mixed>, ok: bool, mutating: bool, awaitingConfirmation: ?bool, result: string, chars: int, resultChars: ?int, truncated: ?bool}
+     */
+    private static function toolCallRecord(int $seq, array $p): array
+    {
+        $guardado = (string) ($p['result'] ?? '');
+        // Lo que midió de verdad SÓLO si alguien lo declaró. No se deduce de la cadena
+        // guardada: una cadena cortada y una completa del mismo largo son idénticas.
+        $medida = \is_int($p['resultChars'] ?? null) ? $p['resultChars'] : null;
+
+        return [
+            'seq' => $seq,
+            'tool' => (string) ($p['tool'] ?? '?'),
+            'arguments' => (array) ($p['arguments'] ?? []),
+            'ok' => ($p['ok'] ?? true) === true,
+            'mutating' => ($p['mutating'] ?? false) === true,
+            // Pedir no es haber hecho: se lee sólo si alguien lo declaró.
+            'awaitingConfirmation' => \is_bool($p['awaitingConfirmation'] ?? null) ? $p['awaitingConfirmation'] : null,
+            'result' => $guardado,
+            'chars' => mb_strlen($guardado),
+            'resultChars' => $medida,
+            'truncated' => $medida === null ? null : $medida > mb_strlen($guardado),
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $p
+     *
+     * @return array{seq: int, id: string, reason: ?string, question: string}
+     */
+    private static function gateRecord(int $seq, array $p): array
+    {
+        return [
+            'seq' => $seq,
+            'id' => (string) ($p['id'] ?? '?'),
+            'reason' => \is_string($p['reason'] ?? null) ? $p['reason'] : null,
+            'question' => (string) ($p['question'] ?? ''),
+        ];
+    }
+
+    /**
+     * @param array{
+     *     systems: array<string, string>,
+     *     entradas: list<array<string, mixed>>,
+     *     retiros: list<array{seq: int, tool: string, code: string, message: string}>,
+     *     llamadas: list<array{seq: int, tool: string, arguments: array<mixed>, ok: bool, mutating: bool, awaitingConfirmation: ?bool, result: string, chars: int, resultChars: ?int, truncated: ?bool}>,
+     *     compuertas: list<array{seq: int, id: string, reason: ?string, question: string}>,
+     *     turnos: list<array{seq: int, role: string, chars: int}>
+     * } $facts
+     *
+     * @return array<string, array{question: string, answered: bool, value?: mixed, because?: string}>
+     */
+    private static function buildAnswers(array $facts): array
+    {
+        $entradas = $facts['entradas'];
         $ultima = $entradas === [] ? null : $entradas[array_key_last($entradas)];
 
-        $answers = [
+        return [
             'tools_offered' => self::respuesta(
                 'tools_offered',
                 $ultima !== null && ($ultima['toolsUnknown'] ?? false) !== true,
@@ -185,75 +260,64 @@ final class SessionObservation
             'context_received' => self::respuesta(
                 'context_received',
                 $ultima !== null,
-                static fn (): array => [
-                    'model' => $ultima['model'] ?? '?',
-                    'endpoint' => $ultima['endpoint'] ?? '?',
-                    // LA REFERENCIA SE RESUELVE; EL CAMPO VIEJO SE LEE.
-                    //
-                    // Los streams escritos antes de `decisions/0039` llevan el texto adentro de la
-                    // llamada, y esos siguen existiendo: leerlos NO es el fallback tramposo que
-                    // `evidence/0224` prohibió. Aquel prohibía caer de vuelta para que un control
-                    // significara algo; esto lee lo que de verdad se escribió. Se intenta la
-                    // referencia PRIMERO, así que en un stream nuevo el campo viejo nunca gana.
-                    'system' => $systems[(string) ($ultima['system_ref'] ?? '')] ?? ($ultima['system'] ?? null),
-                    'messages' => (array) ($ultima['messages'] ?? []),
-                    'calls' => \count($entradas),
-                ],
+                static fn (): array => self::contextReceivedValue($ultima ?? [], $facts['systems'], \count($entradas)),
                 'nadie grabó lo que se le mandó al modelo en esta sesión',
             ),
-            // NUNCA SE CALCULA. Restarle lo ofrecido al catálogo daría un número, y ese número sería
-            // conocimiento que el canal no dio. Se LEE de las declaraciones y se cruza contra lo que
-            // viajó, que son los dos hechos que ya existen.
+            // NUNCA SE CALCULA: se LEE de las declaraciones y se cruza contra lo que viajó.
             'omitted' => self::respuesta(
                 'omitted',
                 true,
                 static fn (): array => self::loRetenido(
-                    $retiros,
+                    $facts['retiros'],
                     array_values(array_filter((array) ($ultima['tools'] ?? []), 'is_string')),
                 ),
                 '',
             ),
             // ── LAS CUATRO DE SALIDA SIEMPRE ESTAN CONTESTADAS, Y UNA LISTA VACIA ES LA RESPUESTA ──
-            //
-            // El stream graba estas cuatro cada vez que ocurren, así que su ausencia significa que no
-            // ocurrieron — y eso SÍ es saber algo. Marcarlas «sin contestar» colapsaría «no llamó
-            // nada» con «nadie lo grabó», que es exactamente la distinción que esta clase existe para
-            // sostener, cometida por la clase que la sostiene.
-            //
-            // Las tres de ENTRADA son al revés: nadie las graba a menos que alguien haya cableado el
-            // observador, así que su ausencia no dice nada del agente — dice algo del instrumento.
-            'called' => self::respuesta('called', true, static fn (): array => $llamadas, ''),
-            'returned' => self::respuesta(
-                'returned',
-                true,
-                static fn (): array => array_map(
-                    // LAS DOS LONGITUDES VIAJAN CON LA RESPUESTA. Entregar el fragmento sin decir que
-                    // lo es deja a quien depura leyendo un pedazo como si fuera todo — y `truncated`
-                    // en `null` dice que nadie lo declaró, que no es lo mismo que no haberse cortado.
-                    static fn (array $l): array => [
-                        'tool' => $l['tool'],
-                        'ok' => $l['ok'],
-                        'result' => $l['result'],
-                        'chars' => $l['chars'],
-                        'resultChars' => $l['resultChars'],
-                        'truncated' => $l['truncated'],
-                    ],
-                    $llamadas,
-                ),
-                '',
-            ),
-            'gate' => self::respuesta('gate', true, static fn (): array => $compuertas, ''),
-            'between_turns' => self::respuesta('between_turns', true, static fn (): array => $turnos, ''),
+            'called' => self::respuesta('called', true, static fn (): array => $facts['llamadas'], ''),
+            'returned' => self::respuesta('returned', true, static fn (): array => self::returnedSummary($facts['llamadas']), ''),
+            'gate' => self::respuesta('gate', true, static fn (): array => $facts['compuertas'], ''),
+            'between_turns' => self::respuesta('between_turns', true, static fn (): array => $facts['turnos'], ''),
         ];
+    }
 
-        $mudas = [];
-        foreach ($answers as $clave => $r) {
-            if ($r['answered'] === false) {
-                $mudas[] = $clave;
-            }
-        }
+    /**
+     * @param array<string, mixed>  $ultima
+     * @param array<string, string> $systems
+     *
+     * @return array<string, mixed>
+     */
+    private static function contextReceivedValue(array $ultima, array $systems, int $calls): array
+    {
+        return [
+            'model' => $ultima['model'] ?? '?',
+            'endpoint' => $ultima['endpoint'] ?? '?',
+            // LA REFERENCIA SE RESUELVE; EL CAMPO VIEJO SE LEE (decisions/0039).
+            'system' => $systems[(string) ($ultima['system_ref'] ?? '')] ?? ($ultima['system'] ?? null),
+            'messages' => (array) ($ultima['messages'] ?? []),
+            'calls' => $calls,
+        ];
+    }
 
-        return new self($session, true, $answers, $mudas);
+    /**
+     * @param list<array{seq: int, tool: string, arguments: array<mixed>, ok: bool, mutating: bool, awaitingConfirmation: ?bool, result: string, chars: int, resultChars: ?int, truncated: ?bool}> $llamadas
+     *
+     * @return list<array{tool: string, ok: bool, result: string, chars: int, resultChars: ?int, truncated: ?bool}>
+     */
+    private static function returnedSummary(array $llamadas): array
+    {
+        return array_map(
+            // LAS DOS LONGITUDES VIAJAN CON LA RESPUESTA.
+            static fn (array $l): array => [
+                'tool' => $l['tool'],
+                'ok' => $l['ok'],
+                'result' => $l['result'],
+                'chars' => $l['chars'],
+                'resultChars' => $l['resultChars'],
+                'truncated' => $l['truncated'],
+            ],
+            $llamadas,
+        );
     }
 
     /**
