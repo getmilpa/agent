@@ -71,9 +71,13 @@ final class WindowCapTest extends TestCase
         [$almacen] = $this->conUnaLlamada($json);
 
         $ventana = $almacen->load('s1')?->window() ?? [];
-        $deHerramienta = array_values(array_filter($ventana, static fn (array $m): bool => $m['role'] === 'assistant'));
+        $deHerramienta = array_values(array_filter(
+            $ventana,
+            static fn (array $m): bool => str_starts_with($m['content'], 'Runtime history:'),
+        ));
 
         self::assertCount(1, $deHerramienta);
+        self::assertSame('user', $deHerramienta[0]['role']);
         self::assertLessThan(mb_strlen($json), mb_strlen($deHerramienta[0]['content']));
         $data = json_decode(explode("\n", $deHerramienta[0]['content'], 2)[1], true, flags: \JSON_THROW_ON_ERROR);
         self::assertSame(mb_substr($json, 0, 600), $data['result']);
@@ -86,8 +90,13 @@ final class WindowCapTest extends TestCase
         [$almacen] = $this->conUnaLlamada('ok: dos plugins');
 
         $ventana = $almacen->load('s1')?->window() ?? [];
-        $deHerramienta = array_values(array_filter($ventana, static fn (array $m): bool => $m['role'] === 'assistant'));
+        $deHerramienta = array_values(array_filter(
+            $ventana,
+            static fn (array $m): bool => str_starts_with($m['content'], 'Runtime history:'),
+        ));
 
+        self::assertCount(1, $deHerramienta);
+        self::assertSame('user', $deHerramienta[0]['role']);
         $data = json_decode(explode("\n", $deHerramienta[0]['content'], 2)[1], true, flags: \JSON_THROW_ON_ERROR);
         self::assertSame('capabilities', $data['tool']);
         self::assertSame('ok: dos plugins', $data['result']);

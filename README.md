@@ -274,14 +274,17 @@ remain unknown. Greenhouse decision0429/evidence0751 defines this distinction.
 ### Resuming tool observations
 
 A resumed session projects recorded tool results as explicitly quoted runtime history
-in assistant messages, with the session ID and event sequence. The stream does not
-record the original provider call IDs, so these observations declare that correlation
-unavailable instead of emitting orphan `tool` messages or inventing assistant calls.
-Original events are unchanged. The result excerpt retains its 600-character limit;
-the complete JSON envelope counts toward the window budget. This is historical data,
-not a model-authored reply or new authority. JSON quoting does not establish immunity
-to prompt injection. Persisting and replaying complete provider exchanges is separate
-work (Greenhouse decision 0440, evidence 0828).
+in `user` messages, with the session ID and event sequence. Keeping runtime envelopes
+out of the `assistant` channel avoids few-shot mimicry on resumed turns while never
+elevating external tool payloads to `system`. The stream does not record the original
+provider call IDs, so these observations declare that correlation unavailable instead
+of emitting orphan `tool` messages or inventing assistant calls. Original events are
+unchanged. The result excerpt retains its 600-character limit; the complete JSON
+envelope counts toward the window budget. This is historical data, not a model-authored
+reply or new authority. JSON quoting does not establish immunity to prompt injection;
+tool authority stays enforced out-of-band by deterministic PHP gates. Persisting and
+replaying complete provider exchanges is separate work (Greenhouse decisions 0440, 0474,
+0475, evidence 0828, 1009, 1010).
 
 ### Observed generation mode
 
