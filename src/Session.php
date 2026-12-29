@@ -232,9 +232,10 @@ final readonly class Session
      * Quote recorded observations without fabricating the provider conversation that produced them.
      *
      * The stream has no provider call IDs or paired assistant calls. A tool-role message here would
-     * therefore be an orphan. These are runtime-authored historical data in the assistant channel,
-     * never system/user instructions or a claim that the model authored this summary. JSON keeps
-     * external content inside the data value; it is not a guarantee against prompt injection.
+     * therefore be an orphan. These are runtime-authored historical data in the user channel — never
+     * system instructions, never a model-authored assistant reply (putting repeated history envelopes
+     * in the assistant channel teaches smaller models to mimic the envelope verbatim instead of acting).
+     * JSON keeps external content inside the data value; it is not a guarantee against prompt injection.
      *
      * @param array{role: string, content: string, seq: int, tool?: string, result?: string} $turn
      */
@@ -334,7 +335,7 @@ final readonly class Session
         foreach ($this->turns as $turn) {
             if ($turn['seq'] > $this->compactedThrough) {
                 $turns[] = [
-                    'role' => $turn['role'] === 'tool' ? 'assistant' : $turn['role'],
+                    'role' => $turn['role'] === 'tool' ? 'user' : $turn['role'],
                     'content' => $this->windowContent($turn),
                     'class' => WindowMessageClass::Turn->value,
                 ];
