@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.5](https://github.com/getmilpa/agent/compare/v0.55.4...v0.55.5) (2026-12-29)
+
+
+### Bug Fixes
+
+* **session:** project resumed tool history in user role ([#166](https://github.com/getmilpa/agent/issues/166)) ([355eaa0](https://github.com/getmilpa/agent/commit/355eaa0f6316c94ddde86d57ee95666801d7fab4))
+
 ## [0.55.4](https://github.com/getmilpa/agent/compare/v0.55.3...v0.55.4) (2026-12-27)
 
 
