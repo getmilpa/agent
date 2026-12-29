@@ -59,7 +59,7 @@ final class WindowClassificationTest extends TestCase
         $window = $session->classifiedWindow();
 
         self::assertSame(['summary', 'briefing', 'turn'], array_column($window, 'class'));
-        self::assertSame(['system', 'system', 'assistant'], array_column($window, 'role'));
+        self::assertSame(['user', 'user', 'assistant'], array_column($window, 'role'));
     }
 
     public function testTheProviderWindowDoesNotContainTheClassificationKey(): void
@@ -83,7 +83,7 @@ final class WindowClassificationTest extends TestCase
         );
 
         self::assertSame($declaredProjection, $providerWindow);
-        self::assertSame(['system', 'system', 'user'], array_column($providerWindow, 'role'));
+        self::assertSame(['user', 'user', 'user'], array_column($providerWindow, 'role'));
         foreach ($providerWindow as $message) {
             self::assertArrayNotHasKey('class', $message);
             self::assertSame(['role', 'content'], array_keys($message));

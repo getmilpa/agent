@@ -293,7 +293,7 @@ final class OpenTrialFactsTest extends TestCase
     private function windowFacts(Session $session, ?int $context): array
     {
         $summary = $session->window($context)[0];
-        self::assertSame('system', $summary['role']);
+        self::assertSame('user', $summary['role']);
         $parts = explode(FactualSummarizer::FACTS_LABEL, $summary['content'], 2);
         self::assertCount(2, $parts);
 

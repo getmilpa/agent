@@ -101,7 +101,7 @@ final class ResumedToolHistoryTest extends TestCase
         $second = $store->recordToolCall('compacted', 'source_read', [], 'retained', true);
         $store->compact('compacted', 'Earlier file inspected.', $first);
         $window = $store->load('compacted')->window();
-        self::assertSame(['system', 'user'], array_column($window, 'role'));
+        self::assertSame(['user', 'user'], array_column($window, 'role'));
         self::assertSame($second, $this->observation($window[1])['seq']);
         self::assertStringNotContainsString('covered', json_encode($window));
     }

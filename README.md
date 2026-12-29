@@ -286,6 +286,13 @@ tool authority stays enforced out-of-band by deterministic PHP gates. Persisting
 replaying complete provider exchanges is separate work (Greenhouse decisions 0440, 0474,
 0475, evidence 0828, 1009, 1010).
 
+The compaction summary, the plan-and-tasks briefing and the elision marker travel in `user`
+messages too. They are observed session data, not instructions, and `WindowMessageClass`
+(`summary`, `briefing`) is what tells them apart from conversation — not the role. Neither
+`window()` nor `classifiedWindow()` gives a projection the `system` role: chat templates
+hoist system messages ahead of the tool catalogue, so each compaction would rewrite the
+start of the request and cost a prefix cache the whole catalogue.
+
 ### Observed generation mode
 
 `ModelCallIntake::thinking` and the optional `thinking` event field preserve the
