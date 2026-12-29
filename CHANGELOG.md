@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.6](https://github.com/getmilpa/agent/compare/v0.55.5...v0.55.6) (2026-12-29)
+
+
+### Bug Fixes
+
+* **session:** project summary, briefing, and elision marker in user role ([#168](https://github.com/getmilpa/agent/issues/168)) ([6f3bddc](https://github.com/getmilpa/agent/commit/6f3bddcc23acf4f4230e669843cd99ae80fa6a2c))
+
 ## [0.55.5](https://github.com/getmilpa/agent/compare/v0.55.4...v0.55.5) (2026-12-29)
 
 
