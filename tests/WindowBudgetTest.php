@@ -367,7 +367,7 @@ final class WindowBudgetTest extends TestCase
         }
         self::assertLessThanOrEqual(4000 * 3 / 5 * WindowBudget::CHARS_PER_TOKEN, $chars);
 
-        self::assertSame('system', $classified[0]['role']);
+        self::assertSame('user', $classified[0]['role']);
         self::assertStringContainsString('older turns elided from this window', $classified[0]['content']);
         self::assertStringContainsString('s1', $classified[0]['content'], 'it says where the full record lives');
         self::assertStringContainsString('turn 50', $classified[\count($classified) - 1]['content']);

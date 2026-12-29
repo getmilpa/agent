@@ -29,7 +29,8 @@ use PHPUnit\Framework\TestCase;
  * never a licence to touch anyone else's window.
  *
  * The baseline includes the explicit result-recovery feedback contract; only its
- * shared recovery policy was added to the original pre-budget fixture.
+ * shared recovery policy was added to the original pre-budget fixture. The summary and the
+ * briefing were later moved from the system role to the user role; their content did not change.
  */
 final class NullBudgetGoldenTest extends TestCase
 {

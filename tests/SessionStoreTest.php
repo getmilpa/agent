@@ -160,7 +160,7 @@ final class SessionStoreTest extends TestCase
 
         $ventana = $despues->window();
         self::assertCount(9, $ventana, 'un resumen más los 8 turnos que no cubre');
-        self::assertSame('system', $ventana[0]['role']);
+        self::assertSame('user', $ventana[0]['role']);
         self::assertStringContainsString('Se migraron 3 entidades', $ventana[0]['content']);
         self::assertSame('turno 33', $ventana[1]['content']);
         self::assertSame('turno 40', $ventana[8]['content']);
@@ -378,7 +378,7 @@ final class SessionStoreTest extends TestCase
 
         $ventana = $almacen->load('s1')?->window() ?? [];
 
-        self::assertSame('system', $ventana[0]['role']);
+        self::assertSame('user', $ventana[0]['role']);
         self::assertStringContainsString('1. entidad', $ventana[0]['content']);
         self::assertStringContainsString('[x] t1: la entidad', $ventana[0]['content']);
         self::assertStringContainsString('[ ] t2: el controller', $ventana[0]['content']);

@@ -290,6 +290,12 @@ final readonly class Session
      * composition down to the two provider fields, so classification can be recorded out of band
      * without teaching a gateway or a model a Milpa-only key.
      *
+     * NOTHING THE SESSION PROJECTS IS A SYSTEM MESSAGE. The summary, the briefing and the elision
+     * marker are observed session data, never instructions — the same rule {@see windowContent()}
+     * keeps for tool results. The role also decides where the text lands: chat templates hoist every
+     * system message ahead of the tool catalogue, so a projection rewritten by each compaction would
+     * change the start of the request and cost a prefix cache everything behind it.
+     *
      * With a declared context, composition is DEFENSIVELY bounded to {@see WindowBudget}'s shares.
      * The primary seam is upstream — a budgeted {@see Compactor} writes the summary already sized —
      * so on a healthy stream these bounds never fire. They exist for the stream written before
@@ -313,7 +319,7 @@ final readonly class Session
                 $content = self::boundedSummaryContent($content, $budget);
             }
             $window[] = [
-                'role' => 'system',
+                'role' => 'user',
                 'content' => $content,
                 'class' => WindowMessageClass::Summary->value,
             ];
@@ -325,7 +331,7 @@ final readonly class Session
         $state = $this->stateBriefing($budget === null ? null : $budget->chars($budget->briefingTokens));
         if ($state !== null) {
             $window[] = [
-                'role' => 'system',
+                'role' => 'user',
                 'content' => $state,
                 'class' => WindowMessageClass::Briefing->value,
             ];
@@ -356,7 +362,7 @@ final readonly class Session
     /**
      * The newest turns that fit what the composed share has left — never fewer than the newest one.
      *
-     * When older turns do not fit, they are not silently absent: one system line NAMES how many
+     * When older turns do not fit, they are not silently absent: one user-role line NAMES how many
      * were elided and where the whole record lives. The newest turn always stays even when it alone
      * overflows the share, because a window that answers «what were we doing» wrong is worse than
      * one slightly over budget.
@@ -381,7 +387,7 @@ final readonly class Session
 
         return array_merge(
             [[
-                'role' => 'system',
+                'role' => 'user',
                 'content' => $marker($firstKept),
                 'class' => WindowMessageClass::Briefing->value,
             ]],
